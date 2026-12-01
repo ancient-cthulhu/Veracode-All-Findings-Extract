@@ -1,5 +1,7 @@
 # Veracode Findings API Export
 
+> Independent, community-maintained tool built on top of the Veracode Platform APIs. Not an official Veracode product, and not affiliated with or endorsed by Veracode, Inc. Credit to Veracode for a genuinely solid, well-documented API that makes a tool like this possible.
+
 Exports Veracode findings for all scan types (SAST, DAST, SCA and SCA Agent, Manual Pen Test, IaC/Container Security) into one CSV.
 
 ## Features

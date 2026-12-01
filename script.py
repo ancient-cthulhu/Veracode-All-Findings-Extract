@@ -33,12 +33,7 @@ import requests
 from veracode_api_signing.plugin_requests import RequestsAuthPluginVeracodeHMAC
 
 
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
 
-# Region-dependent URLs. These are the US defaults; configure_api_base()
-# rebinds all of them at startup for EU / FedRAMP tenants.
 BASE_URL = "https://api.veracode.com"
 APPLICATIONS_URL = f"{BASE_URL}/appsec/v1/applications"
 SANDBOXES_URL_TEMPLATE = f"{BASE_URL}/appsec/v1/applications/{{app_guid}}/sandboxes"
@@ -50,58 +45,35 @@ ANALYSIS_CENTER_BASE = "https://analysiscenter.veracode.com/auth/index.jsp"
 WEB_UI_BASE = "https://web.analysiscenter.veracode.com"
 SCA_UI_BASE = "https://sca.analysiscenter.veracode.com"
 
-# API host per region character (7th char of the API ID prefix, e.g. vera01ei-).
 REGION_API_BASES: dict[str, str] = {
     "e": "https://api.veracode.eu",
     "f": "https://api.veracode.us",
     "g": "https://api.veracode.com",
 }
 
-# 500 is the documented maximum page size for the Findings API.
 DEFAULT_PAGE_SIZE = 500
 MAX_PAGE_SIZE = 500
-# (connect, read) seconds. A short connect timeout fails fast on an
-# unreachable host or proxy; the read timeout covers slow large pages.
 CONNECT_TIMEOUT = 10
 DEFAULT_REQUEST_TIMEOUT = (CONNECT_TIMEOUT, 120)
 NON_SCA_SCAN_TYPES = ("STATIC", "DYNAMIC", "MANUAL")
-# Policy-context scan types requested only when the application's scans list
-# (Applications API, scan_type enum STATIC/DYNAMIC/MANUAL/SCA) contains them.
 POLICY_SKIPPABLE_SCAN_TYPES = frozenset({"DYNAMIC", "MANUAL"})
-# Reconciliation statuses that do not make an application incomplete.
 RECON_OK_STATUSES = frozenset({"OK", "SKIPPED"})
 MAX_ERROR_BODY_LOG = 500
 
-# Findings API query parameters the spec marks "Not valid for the SCA scan
-# type" / "Does not apply to the SCA scan type". They are never sent on a
-# scan_type=SCA request; --violates-policy is applied client-side instead.
 SCA_INVALID_PARAMS = frozenset({
     "include_annot", "violates_policy", "finding_category", "mitigated_after",
 })
 
-# Dynamic Analysis configuration service: "The maximum is 100".
 DA_PAGE_SIZE = 100
 
-# FindingStatus.resolution: the Findings v2.1 spec types it as a plain string
-# with no enum (its example is UNRESOLVED); the platform reports approved
-# mitigations as MITIGATED and false positives as POTENTIAL_FALSE_POSITIVE.
-# Fixed Date is filled only for CLOSED findings whose resolution is blank or
-# UNRESOLVED (an allow-list), so a mitigation, a false positive or any
-# unknown future value is never reported as a code fix.
 FIXED_RESOLUTIONS = frozenset({"", "UNRESOLVED"})
 
-# Retry policy
 RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
 DEFAULT_MAX_ATTEMPTS = 6
 DEFAULT_BASE_BACKOFF = 1.5
 MAX_BACKOFF = 90.0
-# A server-supplied Retry-After above this is not slept through: the request
-# fails as a FetchError instead of stalling every worker for hours.
 MAX_RETRY_AFTER = 300.0
 
-# Request errors that will not succeed on retry (bad TLS trust / --ca-cert,
-# malformed URL or header). Retrying them only burns the backoff budget.
-# SSLError subclasses ConnectionError, so it must be checked first.
 PERMANENT_REQUEST_ERRORS: tuple[type[BaseException], ...] = (
     requests.exceptions.SSLError,
     requests.exceptions.InvalidURL,
@@ -110,22 +82,16 @@ PERMANENT_REQUEST_ERRORS: tuple[type[BaseException], ...] = (
     requests.exceptions.InvalidHeader,
 )
 
-# Veracode documents a 250 request/minute guidance. Warn above this.
 SAFE_RPS = 4.0
 
-# Hard backstop against an endpoint that advertises a next page forever.
-# At the default page size this is 5,000,000 records in one context, far
-# beyond any real application, so hitting it means something is wrong.
 MAX_PAGES_SAFETY_CAP = 10_000
 
-# IaC / Container Security API (uses principal token auth, not HMAC)
 IAC_API_BASE = "https://ui.analysiscenter.veracode.com/container-scan-query/v1"
 IAC_SCANS_URL = f"{IAC_API_BASE}/scans"
 IAC_FINDINGS_URL_TEMPLATE = f"{IAC_API_BASE}/scans/{{scan_id}}/findings"
 IAC_AUTH_TOKEN_PREFIX = "VERACODE-TOKEN vsid="
 IAC_MAX_RECORDS = 5000
 
-# Pre-compiled regexes for the hot-path in strip_html_tags
 _RE_HTML_TAG = re.compile(r"<[^>]+>")
 _RE_WHITESPACE = re.compile(r"\s+")
 
@@ -176,8 +142,6 @@ CSV_FIELDNAMES: list[str] = [
     "Issue ID",
     "Violates Policy",
     "Export Notes",
-    # --- Finding identity and location (appended so existing column
-    # positions are unchanged for consumers that read by position) ---
     "Finding UID",
     "Finding Key",
     "Module",
@@ -187,20 +151,9 @@ CSV_FIELDNAMES: list[str] = [
     "Component ID",
     "Location Detail",
     "Business Unit",
-    # Appended last so every earlier column keeps its position.
     "Last Seen Date",
 ]
 
-# Finding identity
-# ----------------
-# Veracode's issue_id is only unique inside one application, and the same
-# issue_id is reported once per context (policy and each sandbox). A key
-# that is unique across the whole tenant therefore needs all four of:
-#   application GUID | context (POLICY or sandbox GUID) | scan type | issue_id
-# The sandbox GUID is used rather than its name because names can be renamed.
-# The raw API scan_type (STATIC, DYNAMIC, MANUAL, SCA) is used rather than the
-# display label ("SCA Agent", "Dynamic Analysis") so the key does not change
-# if a display rule changes.
 CONTEXT_POLICY = "POLICY"
 CONTEXT_IAC = "IAC"
 UID_HEX_LEN = 16  # 64 bits: ~3e-6 collision odds at 10 million rows
@@ -235,9 +188,6 @@ def _parse_requested_scan_types(scan_type_str: Optional[str]) -> list[str]:
     return [s.strip().upper() for s in scan_type_str.split(",") if s.strip()]
 
 
-# ---------------------------------------------------------------------------
-# Credentials and Region
-# ---------------------------------------------------------------------------
 
 def apply_credential_aliases() -> None:
     """Copy VERACODE_API_ID / VERACODE_API_KEY onto the names the signing
@@ -303,9 +253,6 @@ def configure_api_base(api_base: str) -> None:
     IAC_FINDINGS_URL_TEMPLATE = f"{IAC_API_BASE}/scans/{{scan_id}}/findings"
 
 
-# ---------------------------------------------------------------------------
-# Failure Tracking
-# ---------------------------------------------------------------------------
 
 class FetchError(Exception):
     """Raised when a request could not be completed after all retries."""
@@ -357,9 +304,6 @@ class FailureTracker:
         return not self.failures and not self.mismatches
 
 
-# ---------------------------------------------------------------------------
-# Session Factory
-# ---------------------------------------------------------------------------
 
 class ResolvedEnvSession(requests.Session):
     """Session that reads proxy and CA-bundle settings once per host.
@@ -393,7 +337,6 @@ class ResolvedEnvSession(requests.Session):
     def merge_environment_settings(self, url, proxies, stream, verify, cert):
         proxies = {} if proxies is None else proxies
         if proxies.get("no_proxy") is not None:
-            # A per-request no_proxy changes the bypass decision; not cached.
             env_proxies = requests.utils.get_environ_proxies(url, no_proxy=proxies["no_proxy"])
             bundle = os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE")
         else:
@@ -457,9 +400,6 @@ def _thread_session(ca_cert: Optional[str] = None, use_hmac: bool = True) -> req
     return session
 
 
-# ---------------------------------------------------------------------------
-# Rate Limiter
-# ---------------------------------------------------------------------------
 
 class RateLimiter:
     """Thread-safe token-bucket rate limiter with global cooperative backoff.
@@ -514,13 +454,9 @@ class RateLimiter:
                         return  # token acquired, lock released
                     sleep_needed = (1.0 - self._tokens) / self._rps
 
-            # Sleep WITHOUT holding the lock
             time.sleep(sleep_needed)
 
 
-# ---------------------------------------------------------------------------
-# Request Layer (retry + backoff + failure recording)
-# ---------------------------------------------------------------------------
 
 def _retry_after_seconds(resp: requests.Response) -> Optional[float]:
     """Parse the Retry-After header (seconds form or HTTP-date form)."""
@@ -533,8 +469,6 @@ def _retry_after_seconds(resp: requests.Response) -> Optional[float]:
         pass
     try:
         when = dt.datetime.strptime(raw, "%a, %d %b %Y %H:%M:%S %Z")
-        # utcnow() is deprecated from Python 3.12; use an aware UTC clock and
-        # attach UTC to the parsed value, which %Z leaves naive.
         now = dt.datetime.now(dt.timezone.utc)
         if when.tzinfo is None:
             when = when.replace(tzinfo=dt.timezone.utc)
@@ -571,13 +505,9 @@ def request_with_retry(
     """
     last_detail = "unknown"
     auth_refreshed = False
-    # Resolved here rather than as a default argument, because default
-    # arguments bind once at definition time and would ignore --max-attempts.
     if max_attempts is None:
         max_attempts = DEFAULT_MAX_ATTEMPTS
     max_attempts = max(1, max_attempts)
-    # requests has no default timeout; a stalled socket would hang a worker.
-    # A bare number is the read timeout; the connect timeout is added.
     timeout = kwargs.get("timeout", DEFAULT_REQUEST_TIMEOUT)
     if isinstance(timeout, (int, float)) and not isinstance(timeout, bool):
         timeout = (CONNECT_TIMEOUT, timeout)
@@ -602,8 +532,6 @@ def request_with_retry(
             if resp.status_code in passthrough_statuses:
                 return resp
             if resp.status_code == 401 and auth_refresh and not auth_refreshed:
-                # Credential expired mid-run. Mint a new one and retry this
-                # exact request once before giving up.
                 auth_refreshed = True
                 try:
                     new_headers = auth_refresh()
@@ -623,7 +551,6 @@ def request_with_retry(
             last_detail = f"HTTP {resp.status_code}"
             retry_after = _retry_after_seconds(resp)
             if resp.status_code == 429 and rate_limiter:
-                # Stall every worker, not just this one (pause() is capped).
                 rate_limiter.pause(retry_after if retry_after is not None else 30.0)
             if retry_after is not None and retry_after > MAX_RETRY_AFTER:
                 raise FetchError(
@@ -649,9 +576,6 @@ def request_with_retry(
     raise FetchError(f"{scope}: exhausted {max_attempts} attempts. Last error: {last_detail}")
 
 
-# ---------------------------------------------------------------------------
-# HAL Helpers
-# ---------------------------------------------------------------------------
 
 def _get_embedded(data: dict, key: str) -> list[dict]:
     """Safely extract ``data["_embedded"][key]``, defaulting to ``[]``."""
@@ -771,8 +695,6 @@ def paginate(
         )
         if resp.status_code == 404:
             if page > 0:
-                # A later page vanishing is not 'no data': the earlier pages
-                # said more existed. Fail the context instead of truncating.
                 raise FetchError(
                     f"{scope} page {page}: HTTP 404 mid-walk after "
                     f"{len(records)} records")
@@ -812,9 +734,6 @@ def paginate(
         else:
             empty_streak += 1
 
-        # --- Stop logic -------------------------------------------------
-        # Each signal may independently claim there is more data. Only stop
-        # when none of them does.
         next_link = _has_next(data)
         meta_says_more = total_pages is not None and page < total_pages - 1
         count_says_more = (
@@ -824,11 +743,6 @@ def paginate(
         if not (next_link or meta_says_more or count_says_more):
             break
 
-        # An API that advertises more but keeps returning nothing would spin
-        # forever. Two consecutive empty pages end the walk; if a next link or
-        # total_pages still promised more, that is a truncation, not the end.
-        # (A short count alone is left to the caller's total_elements check,
-        # which reports it as a MISMATCH.)
         if empty_streak >= 2:
             if next_link or meta_says_more:
                 raise FetchError(
@@ -857,9 +771,6 @@ def paginate(
     return records, total_elements, pages_fetched
 
 
-# ---------------------------------------------------------------------------
-# Text Utilities
-# ---------------------------------------------------------------------------
 
 def strip_html_tags(text: Optional[str]) -> Optional[str]:
     """Remove HTML tags, decode entities, and normalise whitespace.
@@ -869,7 +780,6 @@ def strip_html_tags(text: Optional[str]) -> Optional[str]:
     if not text:
         return text
 
-    # Heuristic: long, space-free ASCII means likely base64-encoded HTML.
     if len(text) > 100 and " " not in text and text.isascii():
         try:
             decoded = base64.b64decode(text, validate=True).decode("utf-8", errors="ignore")
@@ -899,9 +809,6 @@ def _extract_business_unit(app_profile: dict[str, Any]) -> Optional[str]:
     return name if name and name != "Not Specified" else None
 
 
-# ---------------------------------------------------------------------------
-# Finding Field Extractors
-# ---------------------------------------------------------------------------
 
 def _extract_cwe_id(details: dict[str, Any]) -> Optional[int]:
     cwe = details.get("cwe")
@@ -975,9 +882,6 @@ def _extract_mitigation_comments(finding: dict[str, Any]) -> Optional[str]:
     return " | ".join(parts) if parts else None
 
 
-# ---------------------------------------------------------------------------
-# Finding Identity and Location
-# ---------------------------------------------------------------------------
 
 def _s(value: Any) -> str:
     """Stringify for keys: None becomes '', whitespace is trimmed."""
@@ -1130,9 +1034,6 @@ def _content_identity(details: dict[str, Any], scan_type: Optional[str]) -> str:
     return "content:" + "~".join(bits)
 
 
-# ---------------------------------------------------------------------------
-# Date Helpers
-# ---------------------------------------------------------------------------
 
 def _days_between(start_iso: Optional[str], end_iso: Optional[str]) -> Optional[int]:
     """Return the number of days between two ISO-8601 date strings, or None."""
@@ -1141,8 +1042,6 @@ def _days_between(start_iso: Optional[str], end_iso: Optional[str]) -> Optional[
     try:
         s = dt.datetime.fromisoformat(start_iso.replace("Z", "+00:00"))
         e = dt.datetime.fromisoformat(end_iso.replace("Z", "+00:00"))
-        # Mixed offset-aware / naive values cannot be subtracted; treat a
-        # missing offset as UTC instead of silently returning None.
         if s.tzinfo is None:
             s = s.replace(tzinfo=dt.timezone.utc)
         if e.tzinfo is None:
@@ -1152,9 +1051,6 @@ def _days_between(start_iso: Optional[str], end_iso: Optional[str]) -> Optional[
         return None
 
 
-# ---------------------------------------------------------------------------
-# Scan-URL Parsing
-# ---------------------------------------------------------------------------
 
 def _parse_scan_url_params(scan_url: str) -> Optional[tuple[int, str]]:
     """Parse ``'Prefix:a:b:12345:extra'`` into ``(12345, '12345:extra')``."""
@@ -1168,9 +1064,6 @@ def _parse_scan_url_params(scan_url: str) -> Optional[tuple[int, str]]:
     return None
 
 
-# ---------------------------------------------------------------------------
-# Veracode Deep-Link Generation
-# ---------------------------------------------------------------------------
 
 def _link_suffix(primary: str, secondary: Optional[str]) -> str:
     return f"{primary}:{secondary}" if secondary else f"{primary}:"
@@ -1205,9 +1098,6 @@ def _link_static(
     base: str, app_guid: str, app_id: Optional[str], app_oid: Optional[str],
     sandbox_guid: Optional[str], finding_obj: Optional[dict], details: Optional[dict],
 ) -> str:
-    # The scan-url params and the app's build list describe POLICY scans
-    # only, so a sandbox finding would deep-link to the policy build. Sandbox
-    # findings get the application-level module list instead.
     if sandbox_guid:
         if app_oid and app_id:
             return f"{base}#AnalyzeAppModuleList:{app_oid}:{app_id}:"
@@ -1215,7 +1105,6 @@ def _link_static(
 
     scan_params = None
     if finding_obj:
-        # Prefer the params for the build the finding actually came from.
         scan_params = (
             finding_obj.get("_finding_scan_params")
             or finding_obj.get("_latest_scan_params")
@@ -1263,7 +1152,6 @@ def _link_sca(
                 return f"{SCA_UI_BASE}/workspaces/{ws}/projects/{pid}/issues"
             return f"{SCA_UI_BASE}/workspaces"
 
-    # Policy-scan params only; a sandbox finding gets the app-level page.
     scan_params = None if sandbox_guid else (finding_obj or {}).get("_latest_scan_params")
     if scan_params and app_oid and app_id:
         return f"{base}#ReviewResultsSCA:{app_oid}:{app_id}:{scan_params}"
@@ -1272,9 +1160,6 @@ def _link_sca(
     return f"{base}#AnalyzeAppSourceComposition:{_link_suffix(app_guid, sandbox_guid)}"
 
 
-# ---------------------------------------------------------------------------
-# Finding Normalisation
-# ---------------------------------------------------------------------------
 
 def _sca_metadata(details: Any) -> dict[str, Any]:
     """finding_details.metadata as a dict.
@@ -1311,7 +1196,6 @@ def normalize_finding(finding: dict[str, Any]) -> dict[str, Any]:
     original_scan_type = scan_type
     details = finding.get("finding_details") or {}
 
-    # Refine scan-type label for display
     if scan_type == "SCA":
         if _sca_metadata(details).get("sca_scan_mode") == "AGENT":
             scan_type = "SCA Agent"
@@ -1328,10 +1212,6 @@ def normalize_finding(finding: dict[str, Any]) -> dict[str, Any]:
     resolution_status = status_obj.get("resolution_status")
     resolution = status_obj.get("resolution")
 
-    # The Findings API has no fix date (FindingStatus has no resolution_date).
-    # For a CLOSED finding that was fixed (not mitigated, not a false
-    # positive) the best available value is last_seen_date: the last scan in
-    # which the flaw was still present. A mitigated finding is never "fixed".
     fixed_date = None
     if (str(status or "").upper() == "CLOSED"
             and _s(resolution).upper() in FIXED_RESOLUTIONS):
@@ -1395,7 +1275,6 @@ def normalize_finding(finding: dict[str, Any]) -> dict[str, Any]:
         "Issue ID": finding.get("issue_id"),
         "Violates Policy": finding.get("violates_policy"),
         "Last Seen Date": last_seen,
-        # Set when per-finding enrichment failed (row kept, links degraded).
         "Export Notes": finding.get("_export_note"),
     }
 
@@ -1444,11 +1323,6 @@ def normalize_iac_finding(
 
     scan_id = iac_record.get("scan_id", "")
 
-    # IaC has no platform issue_id. The exported "Issue ID" is the rule or
-    # CVE id, which repeats across files and scans. Identity is therefore
-    # built from what makes the finding distinct: every file path, the line
-    # span, rule id, finding id and type. scan_id is deliberately excluded
-    # so the same finding keeps the same UID from one scan to the next.
     all_paths = (
         ";".join(str(p) for p in raw_path) if isinstance(raw_path, list) else _s(raw_path)
     )
@@ -1504,9 +1378,6 @@ def normalize_iac_finding(
     }
 
 
-# ---------------------------------------------------------------------------
-# API Fetchers
-# ---------------------------------------------------------------------------
 
 def get_applications(
     session: requests.Session,
@@ -1536,9 +1407,6 @@ def get_applications(
         page_size=DEFAULT_PAGE_SIZE,
         timeout=60,
         on_page=_progress,
-        # A 404 here is a wrong VERACODE_API_BASE, proxy rewrite or path
-        # change, never an empty tenant; exporting zero apps as COMPLETE
-        # would be a silent total loss.
         empty_on_404=False,
     )
 
@@ -1747,9 +1615,6 @@ def get_dynamic_analyses(
     return da_map
 
 
-# ---------------------------------------------------------------------------
-# Findings Fetchers
-# ---------------------------------------------------------------------------
 
 def _fetch_findings_context(
     session: requests.Session,
@@ -1789,17 +1654,9 @@ def _fetch_findings_context(
     if filters.get("violates_policy"):
         params["violates_policy"] = "TRUE"
     if include_annotations:
-        # Without this the annotations node is absent and Mitigation Comments
-        # is always blank.
         params["include_annot"] = "TRUE"
 
-    # NOTE: 'status' is deliberately NOT sent. It is not a documented Findings
-    # API query parameter; sending it silently returns unfiltered data. The
-    # filter is applied client-side by the caller instead.
 
-    # The spec marks these "Not valid for the SCA scan type". If the server
-    # ignored violates_policy, --violates-policy would return every SCA
-    # finding; if it rejected either, every SCA context would fail.
     sca_policy_filter = False
     if scan_type == "SCA":
         sca_policy_filter = bool(filters.get("violates_policy"))
@@ -1860,8 +1717,6 @@ def _fetch_findings_context(
         print(f"    ! MISMATCH {scope}: expected {expected}, got {len(findings)}")
 
     if sca_policy_filter:
-        # Reconciliation compares the unfiltered walk with total_elements;
-        # the policy filter is applied afterwards, like --status.
         kept = [f for f in findings if f.get("violates_policy") is True]
         note = (f"--violates-policy applied client-side: kept {len(kept)} "
                 f"of {len(findings)}")
@@ -1927,8 +1782,6 @@ def _get_all_findings_for_app(
     all_findings: list[dict] = []
     recon_rows: list[dict] = []
 
-    # dict.fromkeys de-duplicates while keeping order: "STATIC,STATIC" must
-    # not fetch (and export) the same context twice.
     requested = list(dict.fromkeys(_parse_requested_scan_types(filters.get("scan_type"))))
     non_sca: list[str]
     if requested:
@@ -1938,17 +1791,11 @@ def _get_all_findings_for_app(
         fetch_sca = True
         non_sca = list(NON_SCA_SCAN_TYPES)
 
-    # Only single scan_type values are documented. Requesting them one at a
-    # time is a few extra calls per app but removes the risk that a
-    # comma-joined value is partially honoured or ignored outright.
     def batches(types: list[str]) -> list[str]:
         if combine_scan_types:
             return [",".join(types)] if types else []
         return list(types)
 
-    # Policy context: a DYNAMIC or MANUAL request for an app whose scans list
-    # has no scan of that type can only return an empty page (39% of all
-    # calls on a benchmark tenant). STATIC and SCA are always requested.
     policy_skipped: list[str] = []
     if app_scan_types is not None:
         policy_skipped = [t for t in non_sca
@@ -1967,7 +1814,6 @@ def _get_all_findings_for_app(
                 contexts.append((sg, sb.get("name", sg)))
 
     for ctx_guid, ctx_name in contexts:
-        # (scan_type value, skip?) in request order.
         if ctx_guid is not None:
             todo = [(b, False) for b in batches(non_sca)]
         elif combine_scan_types:
@@ -1997,9 +1843,6 @@ def _get_all_findings_for_app(
     return all_findings, recon_rows
 
 
-# ---------------------------------------------------------------------------
-# Per-Application Worker (thread pool)
-# ---------------------------------------------------------------------------
 
 def _enrich_finding(
     finding: dict[str, Any],
@@ -2079,7 +1922,6 @@ def _process_application(
         app_oid = app.get("oid") or app.get("alt_org_id")
         app_scan_types = None if request_all_scan_types else _listed_scan_types(app)
 
-        # ---- Single-pass scan-URL parsing ----
         static_params_by_build: dict[int, str] = {}
         dast_url_by_build: dict[int, str] = {}
         latest_scan_params: Optional[str] = None
@@ -2104,10 +1946,6 @@ def _process_application(
 
         print(f"  [{idx}/{total}] {app_name} ({app_guid})")
 
-        # ---- Enrich findings ----
-        # Each finding is enriched on its own: one malformed record (for
-        # example finding_details.metadata arriving as a string) used to
-        # raise out of this loop and discard every finding of the app.
         def enrich(found: list[dict[str, Any]]) -> None:
             for finding in found:
                 try:
@@ -2132,8 +1970,6 @@ def _process_application(
             enrich(findings)
             result = findings
         else:
-            # Enrich and normalise each context here, in the worker, so its
-            # raw dicts are freed before the next context is fetched.
             batch = prepare()
 
             def sink(found: list[dict[str, Any]]) -> None:
@@ -2152,8 +1988,6 @@ def _process_application(
         return result, recon_rows
 
     except Exception as exc:
-        # Anything reaching here is unexpected; record it so the run cannot
-        # report success.
         tracker.record_failure(f"application[{app_name}]", f"{type(exc).__name__}: {exc}")
         print(f"    UNEXPECTED ERROR processing {app_name}: {exc}\n")
         return [], [{
@@ -2169,9 +2003,6 @@ def _process_application(
         }]
 
 
-# ---------------------------------------------------------------------------
-# IaC Live Fetching (principal token auth)
-# ---------------------------------------------------------------------------
 
 def _get_principal_token(ca_cert: Optional[str] = None) -> str:
     """Get a session token via an HMAC-signed principal API call.
@@ -2290,8 +2121,6 @@ def _paginate_iac(
             params=params,
             timeout=90,
             passthrough_statuses=(404,),
-            # Pass the headers this request used so concurrent 401s share
-            # one refresh instead of each minting a new token.
             auth_refresh=functools.partial(tokens.refresh, headers),
         )
         if resp.status_code == 404:
@@ -2325,12 +2154,10 @@ def _paginate_iac(
             if page >= total_pages - 1:
                 break
             if not records:
-                # total_pages promises more but the API returned nothing.
                 raise FetchError(
                     f"{scope} page {page}: empty page while total_pages="
                     f"{total_pages}; stopped after {len(all_records)} records")
         elif len(records) < IAC_MAX_RECORDS or empty_streak:
-            # No pagination block: only a full page can have a successor.
             break
 
         page += 1
@@ -2561,8 +2388,6 @@ def _fetch_iac_data_live(
                                              "FAILED", f"{type(exc).__name__}: {exc}"),
                 })
 
-    # as_completed yields in thread-completion order; sort so the IaC block
-    # of the CSV is reproducible run to run.
     detailed_records.sort(key=lambda r: (_s(r.get("asset_name")).lower(),
                                          _s(r.get("asset_name")), _s(r.get("scan_id"))))
 
@@ -2571,9 +2396,6 @@ def _fetch_iac_data_live(
     return detailed_records
 
 
-# ---------------------------------------------------------------------------
-# Post-processing
-# ---------------------------------------------------------------------------
 
 def _finding_key(row: dict[str, Any]) -> tuple:
     """Identity key for duplicate detection.
@@ -2650,13 +2472,8 @@ def safe_normalize(
         return salvage
 
 
-# Characters that make Excel / LibreOffice / Sheets treat a cell as a formula
-# (OWASP CSV injection). Tab and CR are included because some importers
-# strip them and then evaluate what follows.
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", chr(13))
 
-# os.replace on Windows fails with PermissionError while the destination is
-# open in Excel (no FILE_SHARE_DELETE). Retry a few times, then give up.
 PUBLISH_ATTEMPTS = 5
 PUBLISH_RETRY_DELAY = 2.0
 
@@ -2696,8 +2513,6 @@ def _sort_key(row: dict[str, Any]) -> tuple:
     """
     def s(v: Any) -> str:
         return "" if v is None else str(v)
-    # Finding UID is the final tie-breaker. IaC rows share Issue IDs (rule
-    # or CVE id), so without it their relative order was not deterministic.
     return (s(row.get("Application Name")), s(row.get("Sandbox Name")),
             s(row.get("Scan Type")), s(row.get("Issue ID")),
             s(row.get("Finding UID")))
@@ -2745,9 +2560,6 @@ class PreparedBatch:
             is_dict = isinstance(finding, dict)
             if self.app_name is None and is_dict and finding.get("_app_name"):
                 self.app_name = finding.get("_app_name")
-            # Only findings with a real issue_id can be compared: SCA
-            # findings may carry issue_id=null, and keying those on None
-            # made every one of them a "duplicate" of the first.
             if is_dict and not _blank(finding.get("issue_id")):
                 key = _finding_key(finding)
                 if key in self._seen:
@@ -2806,14 +2618,8 @@ class StreamingExporter:
         self.status_filter = status_filter
         self.dedup = dedup
         self.raw_cells = raw_cells
-        # Plain utf-8 by default. utf-8-sig makes Excel happy but prefixes a
-        # BOM to the first header cell, which silently breaks csv.DictReader
-        # and any downstream keying on "Application Name".
         self._encoding = "utf-8-sig" if excel_bom else "utf-8"
 
-        # Temp paths are created in __enter__ (tempfile.mkstemp: O_EXCL,
-        # mode 0600, unpredictable name, same directory as the destination
-        # so os.replace stays atomic).
         self._csv_tmp: Optional[str] = None
         self._recon_tmp: Optional[str] = None
         self._raw_tmp: Optional[str] = None
@@ -2826,11 +2632,6 @@ class StreamingExporter:
         self.by_scan_type: CollCounter = CollCounter()
         self.recon_written = 0
         self._duplicate_samples: list[tuple] = []
-        # Finding UID collision tracking. For API findings a collision can
-        # only occur inside one application's batch, so a per-batch set is
-        # exact. IaC findings for one asset can span several scan records
-        # (batches), so IaC UIDs are tracked across the whole run. IaC
-        # volume is small enough that this stays cheap.
         self.uid_collisions = 0
         self._uid_collision_samples: list[tuple[str, str]] = []
         self._iac_uids: set[str] = set()
@@ -2898,8 +2699,6 @@ class StreamingExporter:
 
         with self._lock:
             if self._raw_fh:
-                # JSON Lines, not one giant indented array: constant memory
-                # and the file stays readable if the run is interrupted.
                 self._raw_fh.writelines(batch.raw_lines)
 
             self.duplicates_seen += batch.duplicates
@@ -2910,12 +2709,6 @@ class StreamingExporter:
             self.rows_filtered_out += batch.filtered_out
 
             if batch.retained_dups:
-                # The key includes app, context and scan type, so a duplicate
-                # is the same finding written twice: the CSV is not a clean
-                # one-row-per-finding extract. With --dedup the extra rows
-                # are removed and the output is clean; a repeated API page
-                # (the usual cause) has already failed its context in
-                # paginate(), so that is not counted a second time here.
                 self.tracker.record_failure(
                     f"duplicates[{batch.app_name or '?'}]",
                     f"{batch.retained_dups} duplicate finding row(s) written; "
@@ -3011,9 +2804,6 @@ class StreamingExporter:
         return self._uid_collision_samples
 
 
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
 
 def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
@@ -3099,16 +2889,12 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--ignore-failures", action="store_true", default=False,
                    help="Exit 0 even when requests failed. Not recommended.")
     args = p.parse_args(argv)
-    # Reject values that would otherwise fail deep in the run: a page size
-    # above the Findings API maximum, a zero pool, or a zero rate (which
-    # divides by zero in the rate limiter).
     if not 1 <= args.page_size <= MAX_PAGE_SIZE:
         p.error(f"--page-size must be between 1 and {MAX_PAGE_SIZE}")
     if args.max_workers < 1:
         p.error("--max-workers must be at least 1")
     if args.rate_limit <= 0:
         p.error("--rate-limit must be greater than 0")
-    # 0 used to mean "all apps" (falsy) and -1 silently dropped the last app.
     if args.max_apps is not None and args.max_apps < 1:
         p.error("--max-apps must be at least 1")
     if args.max_attempts < 1:
@@ -3116,9 +2902,6 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     return args
 
 
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
 
 def main() -> int:
     args = _parse_args()
@@ -3137,7 +2920,6 @@ def main() -> int:
               f"{args.rate_limit * 60:.0f} req/min. Veracode guidance is to stay "
               f"under 250 req/min. Expect 429s.\n")
 
-    # --- Build filter dict ---
     filters: dict[str, Any] = {}
     if args.scan_type:
         filters["scan_type"] = args.scan_type
@@ -3150,7 +2932,6 @@ def main() -> int:
     if args.violates_policy:
         filters["violates_policy"] = True
 
-    # --- Scan-type routing ---
     requested_types = _parse_requested_scan_types(args.scan_type)
     if requested_types:
         unknown = set(requested_types) - VALID_SCAN_TYPES
@@ -3161,13 +2942,10 @@ def main() -> int:
 
     fetch_api_findings = not requested_types or bool(set(requested_types) & API_SCAN_TYPES)
     fetch_iac = not requested_types or "IAC" in requested_types
-    # The SCA workspace and Dynamic Analysis lookups only build deep links for
-    # their own scan type; skip their tenant-wide fan-out when not requested.
     fetch_sca_links = not requested_types or "SCA" in requested_types
     fetch_da_links = not requested_types or "DYNAMIC" in requested_types
     include_annotations = not args.no_annotations
 
-    # --- Banner ---
     print("\n" + "=" * 70)
     print("  VERACODE FINDINGS API EXPORT")
     print("=" * 70)
@@ -3198,7 +2976,6 @@ def main() -> int:
         print("        extract discrepancies.")
     print("=" * 70 + "\n")
 
-    # --- Phase 1: Pre-fetch lookup data ---
     sca_map: dict[str, dict[str, str]] = {}
     da_map: dict[str, list[dict[str, Any]]] = {}
     applications: list[dict[str, Any]] = []
@@ -3228,11 +3005,7 @@ def main() -> int:
                 print("  No Dynamic Analysis found")
             print("=" * 70 + "\n")
 
-        # --- Phase 2: Resolve application list ---
         if args.app_guid:
-            # Fetch the real record. The previous stub had no id/oid/profile,
-            # so Team Name came out blank and every static and SCA deep link
-            # silently degraded to a generic module-list URL.
             print(f"Processing single application: {args.app_guid}")
             try:
                 resp = request_with_retry(
@@ -3279,7 +3052,6 @@ def main() -> int:
     finally:
         session.close()
 
-    # --- Filter SCA map to relevant apps (link generation only) ---
     if sca_map and applications:
         app_guids = {a.get("guid") for a in applications if a.get("guid")}
         app_names_lc = {a.get("profile", {}).get("name", "").lower() for a in applications}
@@ -3292,11 +3064,9 @@ def main() -> int:
         }
         print(f"  Filtered SCA mappings: {orig} -> {len(sca_map)} (relevant to selected apps)")
 
-    # --- Phase 3: Fetch findings concurrently, streaming to disk ---
     timestamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     out_stem = os.path.splitext(args.output)[0]
     recon_path = out_stem + f"_reconciliation_{timestamp}.csv"
-    # Next to --output (same stem as the reconciliation file), not the CWD.
     raw_path = (out_stem + f"_raw_{timestamp}.jsonl") if args.raw_json else None
 
     apps_with_findings = 0
@@ -3340,12 +3110,6 @@ def main() -> int:
                             prepare=exporter.new_batch,
                         )
 
-                    # Bounded sliding window. Submitting all 15,000 tasks up front
-                    # and draining with as_completed defeats streaming: completed
-                    # futures hold their result lists until consumed, so the whole
-                    # tenant ends up resident anyway. Keeping only a few in flight
-                    # caps live findings at roughly window x findings-per-app,
-                    # while the pool stays saturated.
                     app_iter = iter(list(enumerate(applications, 1)))
                     window = max(2, args.max_workers * 2)
                     pending: deque = deque()
@@ -3380,7 +3144,6 @@ def main() -> int:
                 print("\n  Skipping API findings fetch "
                       "(--scan-type does not include API scan types)\n")
 
-            # --- Phase 4: IaC integration ---
             if fetch_iac:
                 print("\n" + "=" * 70)
                 print("  FETCHING IAC SCAN DATA")
@@ -3390,8 +3153,6 @@ def main() -> int:
                 if args.app_name:
                     iac_filter_set = {n.strip() for n in args.app_name.split(",") if n.strip()}
                 elif args.app_guid:
-                    # A single-app run must not export every IaC asset in
-                    # the tenant; match IaC assets to the resolved app name.
                     iac_filter_set = {
                         (a.get("profile") or {}).get("name", "")
                         for a in applications
@@ -3480,7 +3241,6 @@ def main() -> int:
         print("  Close the file and rename the temp file, or re-run.\n")
         return 1
 
-    # --- Duplicate analysis ---
     print("\n" + "=" * 70)
     print("  DUPLICATE ANALYSIS")
     print("=" * 70)
@@ -3500,7 +3260,6 @@ def main() -> int:
         print("  (see above) or one IaC finding repeated across scans of an asset.")
     print("=" * 70)
 
-    # --- Outputs ---
     print("\n" + "=" * 70)
     print("  SAVING RESULTS")
     print("=" * 70)

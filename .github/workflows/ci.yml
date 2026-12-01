@@ -33,8 +33,6 @@ jobs:
       - name: Security lint
         run: pipx run bandit -q -ll script.py
       - name: Dependency audit
-        # Audit exactly what was installed (--no-deps), not httpie and friends
-        # that veracode-api-signing declares but the script never imports.
         run: |
           pip freeze > installed.txt
           pipx run pip-audit -r installed.txt --no-deps --disable-pip
