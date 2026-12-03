@@ -3843,6 +3843,13 @@ def _main() -> int:
 
     fetch_api_findings = not requested_types or bool(set(requested_types) & API_SCAN_TYPES)
     fetch_iac = not requested_types or "IAC" in requested_types
+    # IaC rows have no CWE and no policy result, so these filters drop all of them.
+    iac_excluded_by = ", ".join(name for name, on in (
+        ("--cwe", args.cwe), ("--violates-policy", args.violates_policy)) if on)
+    if fetch_iac and iac_excluded_by:
+        fetch_iac = False
+    else:
+        iac_excluded_by = ""
     # The SCA workspace and Dynamic Analysis lookups only build deep links for
     # their own scan type; skip their tenant-wide fan-out when not requested.
     fetch_sca_links = not requested_types or "SCA" in requested_types
@@ -4191,6 +4198,11 @@ def _main() -> int:
                               f"application profile and used placeholders")
                 else:
                     print("  No IaC scan data found.\n")
+            elif iac_excluded_by:
+                detail = (f"IaC not fetched: {iac_excluded_by} excludes every IaC row "
+                          "(IaC findings have no CWE and no policy result)")
+                print(f"\n  {detail}\n")
+                tracker.record_recon(_iac_list_recon("SKIPPED", detail))
 
             # Rows for work outside any app (IaC scan list / token).
             exporter.write_recon(tracker.extra_recon)

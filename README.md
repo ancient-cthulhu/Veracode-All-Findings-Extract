@@ -64,9 +64,9 @@ After any run, check the reconciliation CSV for rows where Status is `MISMATCH` 
 |`--scan-type`      |All     |STATIC, DYNAMIC, MANUAL, SCA, IAC (comma-separated)  |
 |`--severity`       |None    |Exact severity (0-5). IaC: applied to the mapped severity |
 |`--severity-gte`   |None    |Minimum severity (0-5). IaC: applied to the mapped severity|
-|`--cwe`            |None    |CWE ID(s), comma-separated. Excludes IaC rows (no CWE)|
+|`--cwe`            |None    |CWE ID(s), comma-separated. Excludes IaC rows (no CWE; IaC is not fetched)|
 |`--status`         |None    |OPEN or CLOSED (applied client-side)                 |
-|`--violates-policy`|False   |Only findings that fail policy (SCA: filtered client-side, the parameter is not valid for SCA). Excludes IaC rows (no policy result)|
+|`--violates-policy`|False   |Only findings that fail policy (SCA: filtered client-side, the parameter is not valid for SCA). Excludes IaC rows (no policy result; IaC is not fetched)|
 |`--include-sandbox`|False   |Include sandbox findings                             |
 |`--max-apps`       |None    |Limit apps processed (testing). Must be 1 or more    |
 |`--iac-all-scans`  |False   |IaC: export every historical scan per asset (default: latest scan only)|
@@ -118,7 +118,7 @@ Use the exit code to gate pipelines. Auth failures (401/403) are fatal, never re
 
 Fetched on every run unless excluded with `--scan-type`. No browser cookies needed: the script exchanges your HMAC credentials for a short-lived token (`/api/authn/v2/principal`) and refreshes it automatically if it expires mid-run. IaC assets are matched to applications by name (case-insensitive). Unmatched assets are still exported under a placeholder app entry.
 
-The scan list is the full scan history, so by default only the latest scan per asset (asset ID, or name when a record has no ID, asset type, scan type, by `scanned_at`; ties go to the highest scan ID, numeric IDs compared as numbers) is exported; older scans would repeat every finding as OPEN. If an asset has a `scanned_at` the script cannot read, all its scans are exported and the run is INCOMPLETE (it never guesses). `--iac-all-scans` keeps the history. Each IaC scan gets a reconciliation row (`Context` = `iac-scan:<scan id>`, expected = `pagination.total_elements` when the API reports it); a failed scan list gets an `iac-scans` row, and a 404 scan list an `iac-scans` `NO_SCAN` row (read as no IaC scans, not a failure). `--severity`/`--severity-gte` apply to IaC rows, `--cwe`/`--violates-policy` exclude them; filtered rows are noted in the IaC row's Detail. IaC rows are ordered by asset name and scan ID.
+The scan list is the full scan history, so by default only the latest scan per asset (asset ID, or name when a record has no ID, asset type, scan type, by `scanned_at`; ties go to the highest scan ID, numeric IDs compared as numbers) is exported; older scans would repeat every finding as OPEN. If an asset has a `scanned_at` the script cannot read, all its scans are exported and the run is INCOMPLETE (it never guesses). `--iac-all-scans` keeps the history. Each IaC scan gets a reconciliation row (`Context` = `iac-scan:<scan id>`, expected = `pagination.total_elements` when the API reports it); a failed scan list gets an `iac-scans` row, and a 404 scan list an `iac-scans` `NO_SCAN` row (read as no IaC scans, not a failure). `--severity`/`--severity-gte` apply to IaC rows (filtered rows are noted in the IaC row's Detail). `--cwe`/`--violates-policy` exclude every IaC row, so IaC is not fetched with them (an `iac-scans` `SKIPPED` row says so). IaC rows are ordered by asset name and scan ID.
 
 ## Output Files
 
