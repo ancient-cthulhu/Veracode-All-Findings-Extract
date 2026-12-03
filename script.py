@@ -3196,6 +3196,22 @@ def _sort_key(row: dict[str, Any]) -> tuple:
             s(row.get("Finding UID")))
 
 
+def _batch_recon(app_name: Optional[str], app_guid: Any, context: str, status: str,
+                 count: int, detail: str) -> dict[str, Any]:
+    """Reconciliation row for rows written twice or sharing a Finding UID."""
+    return {
+        "Application Name": app_name or "",
+        "Application GUID": app_guid or "",
+        "Context": context,
+        "Scan Type Requested": "ALL",
+        "Expected (API total_elements)": "",
+        "Retrieved": count,
+        "Pages Fetched": 0,
+        "Status": status,
+        "Detail": detail[:300],
+    }
+
+
 class PreparedBatch:
     """One application's findings, normalised as they arrive.
 
@@ -3242,7 +3258,6 @@ class PreparedBatch:
         if self._dedup:
             self.duplicates_removed += 1
             return True
-        self.retained_dups += 1
         return False
 
     def add(self, raw_findings: list[dict[str, Any]]) -> None:
@@ -3258,11 +3273,13 @@ class PreparedBatch:
             # findings may carry issue_id=null, and keying those on None
             # made every one of them a "duplicate" of the first.
             has_issue = is_dict and not _blank(finding.get("issue_id"))
+            is_dup = False
             if has_issue:
                 key = _finding_key(finding)
                 if key in self._seen:
                     if self._drop_duplicate(key):
                         continue
+                    is_dup = True
                 self._seen.add(key)
 
             row = safe_normalize(finding, self._tracker)
@@ -3277,10 +3294,16 @@ class PreparedBatch:
                     if self._drop_duplicate((finding.get("_app_guid"),
                                              finding.get("_sandbox_guid"), uid)):
                         continue
+                    is_dup = True
                 self._seen_uid.setdefault(uid, digest)
             if not _row_passes_filters(row, self._status_filter, self._filters):
                 self.filtered_out += 1
                 continue
+            if is_dup:
+                # Counted only when written, and marked so write_batch does
+                # not count it as a UID collision.
+                self.retained_dups += 1
+                row["_duplicate"] = True
             self.rows.append(row)
 
 
@@ -3401,23 +3424,25 @@ class StreamingExporter:
         return PreparedBatch(self.tracker, self.status_filter, self.dedup,
                              bool(self.raw_json_path), self.filters)
 
-    def write_batch(self, raw_findings: "list[dict[str, Any]] | PreparedBatch") -> None:
+    def write_batch(self, raw_findings: "list[dict[str, Any]] | PreparedBatch") -> bool:
         """Write one application's findings: raw dicts or a PreparedBatch.
 
         Duplicate detection is exact despite streaming: a duplicate can only
         arise within one (app, sandbox, scan_type), and all of an
         application's contexts are fetched by a single worker, so the whole
-        equivalence class is present in this batch.
+        equivalence class is present in this batch. Returns True when the
+        batch wrote duplicate or UID-colliding rows (a DUPLICATE /
+        UID_COLLISION reconciliation row is written for each).
         """
         if isinstance(raw_findings, PreparedBatch):
             batch = raw_findings
         else:
             if not raw_findings:
-                return
+                return False
             batch = self.new_batch()
             batch.add(raw_findings)
         if not batch.retrieved:
-            return
+            return False
 
         with self._lock:
             if self._raw_fh:
@@ -3432,6 +3457,10 @@ class StreamingExporter:
             self.duplicates_removed += batch.duplicates_removed
             self.rows_filtered_out += batch.filtered_out
 
+            rows = batch.rows
+            name = batch.app_name or (rows[0].get("Application Name") if rows else None)
+            guid = rows[0].get("Application ID") if rows else None
+            problems: list[dict[str, Any]] = []
             if batch.retained_dups:
                 # The key includes app, context and scan type, so a duplicate
                 # is the same finding written twice: the CSV is not a clean
@@ -3439,12 +3468,12 @@ class StreamingExporter:
                 # are removed and the output is clean; a repeated API page
                 # (the usual cause) has already failed its context in
                 # paginate(), so that is not counted a second time here.
-                self.tracker.record_failure(
-                    f"duplicates[{batch.app_name or '?'}]",
-                    f"{batch.retained_dups} duplicate finding row(s) written; "
-                    f"re-run, or pass --dedup to drop them")
+                detail = (f"{batch.retained_dups} duplicate finding row(s) written; "
+                          f"re-run, or pass --dedup to drop them")
+                self.tracker.record_failure(f"duplicates[{name or '?'}]", detail)
+                problems.append(_batch_recon(name, guid, "duplicates", "DUPLICATE",
+                                             batch.retained_dups, detail))
 
-            rows = batch.rows
             batch_uids: set[str] = set()
             distinct = 0
             for row in rows:
@@ -3452,7 +3481,10 @@ class StreamingExporter:
                 if not uid:
                     continue
                 if uid in batch_uids:
-                    hit, distinct = True, distinct + 1
+                    # A retained API duplicate is reported above, not here.
+                    hit = True
+                    if not row.get("_duplicate"):
+                        distinct += 1
                 elif row.get("Scan Type") == "IAC" and uid in self._iac_uids:
                     # The same IaC finding in two scans of an asset is history
                     # (--iac-all-scans); without it, two records collided.
@@ -3470,20 +3502,20 @@ class StreamingExporter:
                 batch_uids.add(uid)
                 if row.get("Scan Type") == "IAC":
                     self._iac_uids.add(uid)
-            # Retained API duplicates were already recorded above.
-            distinct -= batch.retained_dups
             if distinct > 0:
-                name = batch.app_name or (rows[0].get("Application Name") if rows else None)
-                self.tracker.record_failure(
-                    f"uid-collisions[{name or '?'}]",
-                    f"{distinct} row(s) share a Finding UID with a different record; "
-                    f"a consumer keyed on Finding UID would keep only one of them")
+                detail = (f"{distinct} row(s) share a Finding UID with a different record; "
+                          f"a consumer keyed on Finding UID would keep only one of them")
+                self.tracker.record_failure(f"uid-collisions[{name or '?'}]", detail)
+                problems.append(_batch_recon(name, guid, "uid-collisions", "UID_COLLISION",
+                                             distinct, detail))
+            self._write_recon_locked(problems)
 
             rows.sort(key=_sort_key)
             self._write_rows(rows, batch.app_name)
             for row in rows:
                 self.by_scan_type[str(row.get("Scan Type"))] += 1
             self.rows_written += len(rows)
+        return bool(problems)
 
     def _render(self, rows: list[dict[str, Any]]) -> str:
         buf = io.StringIO()
@@ -3546,11 +3578,14 @@ class StreamingExporter:
         if not rows:
             return
         with self._lock:
-            for row in rows:
-                self._recon_writer.writerow(
-                    row if self.raw_cells else _csv_safe_row(row, RECON_FIELDNAMES))
-                self.recon_status[str(row.get("Status"))] += 1
-            self.recon_written += len(rows)
+            self._write_recon_locked(rows)
+
+    def _write_recon_locked(self, rows: list[dict[str, Any]]) -> None:
+        for row in rows:
+            self._recon_writer.writerow(
+                row if self.raw_cells else _csv_safe_row(row, RECON_FIELDNAMES))
+            self.recon_status[str(row.get("Status"))] += 1
+        self.recon_written += len(rows)
 
     def _publish_one(self, tmp: str, final: str) -> None:
         """os.replace with a few retries for Windows sharing violations."""
@@ -4018,8 +4053,9 @@ def _main() -> int:
                                 findings_retrieved += len(findings)
                                 if findings:
                                     apps_with_findings += 1
-                                exporter.write_batch(findings)
-                                if any(r.get("Status") not in RECON_OK_STATUSES for r in rows):
+                                batch_problem = exporter.write_batch(findings)
+                                if batch_problem or any(
+                                        r.get("Status") not in RECON_OK_STATUSES for r in rows):
                                     apps_failed += 1
                                 else:
                                     apps_ok += 1
