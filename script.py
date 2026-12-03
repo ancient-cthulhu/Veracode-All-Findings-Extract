@@ -74,7 +74,8 @@ NON_SCA_SCAN_TYPES = ("STATIC", "DYNAMIC", "MANUAL")
 # (Applications API, scan_type enum STATIC/DYNAMIC/MANUAL/SCA) contains them.
 POLICY_SKIPPABLE_SCAN_TYPES = frozenset({"DYNAMIC", "MANUAL"})
 # Reconciliation statuses that do not make an application incomplete.
-RECON_OK_STATUSES = frozenset({"OK", "SKIPPED"})
+# NO_SCAN: an HTTP 404 read as "nothing scanned here" (counted in the summary).
+RECON_OK_STATUSES = frozenset({"OK", "SKIPPED", "NO_SCAN"})
 MAX_ERROR_BODY_LOG = 500
 
 # Findings API query parameters the spec marks "Not valid for the SCA scan
@@ -1785,9 +1786,10 @@ def get_sandboxes(
 ) -> tuple[list[dict[str, Any]], Optional[dict[str, Any]]]:
     """Return ``(sandboxes with a GUID, problem recon row or None)``.
 
-    Paginated. A failed, 404, short or malformed list is recorded as a
-    failure and returned as a ``Context=sandboxes`` reconciliation row, so
-    the app is counted FAILED rather than looking like it has no sandboxes.
+    Paginated. A failed, short or malformed list is recorded as a failure
+    and returned as a ``Context=sandboxes`` reconciliation row, so the app is
+    counted FAILED rather than looking like it has no sandboxes. A 404 is a
+    NO_SCAN row (no sandboxes), not a failure.
     """
     url = SANDBOXES_URL_TEMPLATE.format(app_guid=app_guid)
     scope = f"sandboxes[{app_name}]"
@@ -1808,11 +1810,12 @@ def get_sandboxes(
 
     problems: list[tuple[str, str]] = []
     if pages == 0:
-        # The app was just listed, so its sandbox list should exist.
-        problems.append(("NOT_FOUND", "HTTP 404 on the sandbox list; no sandbox "
-                                      "findings were requested for this app"))
-        tracker.record_failure(scope, problems[-1][1])
-    elif expected is not None and expected != len(sandboxes):
+        # 404 on page 0: read as "no sandboxes", like a never-scanned sandbox.
+        # The spec only says "Sandbox page not found"; origin/main read it as empty.
+        detail = "HTTP 404 on the sandbox list: read as no sandboxes"
+        print(f"    {scope}: {detail}")
+        return [], _sandbox_list_recon(app_name, app_guid, "NO_SCAN", detail)
+    if expected is not None and expected != len(sandboxes):
         tracker.record_mismatch(scope, expected, len(sandboxes))
         problems.append(("MISMATCH", f"sandbox list: API reported {expected}, "
                                      f"retrieved {len(sandboxes)}"))
@@ -2164,12 +2167,17 @@ def _fetch_findings_context(
     recon["Pages Fetched"] = pages
 
     if pages == 0:
-        # 404 = empty only if the scans list has no scan of this type; else access/routing.
+        # 404 = no scan in a sandbox (a never-scanned sandbox), or in the policy
+        # context when the scans list has no such scan; else access/routing.
         types = set(_parse_requested_scan_types(scan_type)) or set(NON_SCA_SCAN_TYPES)
         confirmed = (sandbox_guid is None and listed_scan_types is not None
                      and listed_scan_types <= API_SCAN_TYPES
                      and not types & listed_scan_types)
-        if confirmed:
+        if sandbox_guid:
+            recon["Status"] = "NO_SCAN"
+            recon["Detail"] = "HTTP 404: read as no scan in this sandbox"
+        elif confirmed:
+            recon["Status"] = "NO_SCAN"
             recon["Detail"] = (f"HTTP 404: no {scan_type or 'ALL'} scan in the "
                                "application's scans list")
         else:
@@ -2717,13 +2725,18 @@ def _fetch_iac_scans(
             scope="iac-scans",
             rate_limiter=rate_limiter,
             tracker=tracker,
-            # A 404 on the list itself is not "no scans" (as for the app list).
+            # A 404 on the list is a NO_SCAN row, never silently empty.
             empty_on_404=False,
         )
+    except NotFoundError as exc:
+        # Read as "no IaC scans" (IAC is a default type): visible, not a failure.
+        tracker.record_recon(_iac_list_recon(
+            "NO_SCAN", f"HTTP 404 on the IaC scan list: read as no IaC scans ({exc})"))
+        print(f"  No IaC scans: HTTP 404 on the IaC scan list ({exc})")
+        return []
     except FetchError as exc:
         tracker.record_failure("iac-scans", str(exc))
-        tracker.record_recon(_iac_list_recon(
-            "NOT_FOUND" if isinstance(exc, NotFoundError) else "FAILED", str(exc)))
+        tracker.record_recon(_iac_list_recon("FAILED", str(exc)))
         print(f"  FAILED to fetch IaC scans: {exc}")
         return []
 
@@ -4173,6 +4186,9 @@ def _main() -> int:
     print(f"  Work contexts registered  : {exporter.recon_written}")
     print("  Reconciliation statuses   : " + (", ".join(
         f"{k} {v}" for k, v in sorted(exporter.recon_status.items())) or "none"))
+    if exporter.recon_status.get("NO_SCAN"):
+        print(f"  No scan (HTTP 404)        : {exporter.recon_status['NO_SCAN']} context(s), "
+              "read as nothing scanned (NO_SCAN rows; not a failure)")
     print(f"  API pages retrieved       : {tracker.pages_ok}")
     print(f"  API pages failed          : {tracker.pages_failed}")
     print(f"  Findings retrieved        : {findings_retrieved}")
