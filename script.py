@@ -1261,10 +1261,9 @@ def _content_identity(details: dict[str, Any], scan_type: Optional[str],
     for tag, key in (("av", "attack_vector"), ("rl", "relative_location")):
         if not _blank(details.get(key)):
             bits.append(f"{tag}:{_s(details.get(key))}")
-    desc = _s(description)
+    desc = _desc_hash(description)
     if desc:
-        bits.append("desc:" + hashlib.sha256(
-            desc.encode("utf-8", "surrogatepass")).hexdigest()[:12])
+        bits.append("desc:" + desc)
     return "content:" + "~".join(bits)
 
 
@@ -1492,14 +1491,26 @@ def _sca_is_agent(details: Any) -> bool:
     return _s(_sca_metadata(details).get("sca_scan_mode")).upper() == "AGENT"
 
 
+def _desc_hash(description: Any) -> str:
+    """Hash of the description as the CSV shows it (HTML stripped, spaces collapsed)."""
+    text = _s(strip_html_tags(description) if isinstance(description, str) else description)
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:12] if text else ""
+
+
 def _sca_identity(details: dict[str, Any], description: Any = None) -> Optional[str]:
-    """Stable identity for an SCA finding, or None without a component_id.
+    """Stable identity for an SCA finding, or None without a component.
 
     component_id names the library version and the CVE (or SRCCLR id) names
-    the vulnerability. Upload paths are not used: they embed a per-upload
-    file id (``file330108_1682024184933_html/...``) that changes every scan.
+    the vulnerability. Paths are never used: upload paths embed a per-upload
+    file id (``file330108_1682024184933_html/...``) that changes every scan,
+    and an agent record lists every manifest, so adding one would re-key it.
     """
     comp = _s(details.get("component_id"))
+    agent = _sca_is_agent(details)
+    if not comp and agent:
+        # Agent record without component_id: library file name + version (spec fields).
+        lib, ver = _s(details.get("component_filename")), _s(details.get("version"))
+        comp = f"lib:{lib}@{ver}" if lib else ""
     if not comp:
         return None
     vuln = _s(_extract_cve_id(details))
@@ -1507,15 +1518,13 @@ def _sca_identity(details: dict[str, Any], description: Any = None) -> Optional[
         cwe = _s(_extract_cwe_id(details))
         vuln = f"cwe:{cwe}" if cwe else ""
         # No vulnerability id: the description tells two vulnerabilities apart.
-        desc = _s(description)
+        desc = _desc_hash(description)
         if desc:
-            vuln += "~desc:" + hashlib.sha256(
-                desc.encode("utf-8", "surrogatepass")).hexdigest()[:12]
+            vuln += "~desc:" + desc
     key = f"sca:{comp}~{vuln}"
-    if _sca_is_agent(details):
-        # Agent findings: distinct from upload findings, and one per manifest path.
-        paths = sorted(_sca_paths(details))
-        key += "~agent" + (":" + ";".join(paths) if paths else "")
+    if agent:
+        # Agent and upload findings of one library and CVE stay apart.
+        key += "~agent"
     return key
 
 
