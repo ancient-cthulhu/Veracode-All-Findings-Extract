@@ -700,6 +700,10 @@ def _record_identity(record: Any) -> Any:
                 return ("sca", sid)
         if "scan_type" not in record and not _blank(record.get("guid")):
             return ("guid", _s(record.get("guid")))
+    return _record_hash(record)
+
+
+def _record_hash(record: Any) -> tuple[str, str]:
     blob = json.dumps(record, sort_keys=True, default=str, ensure_ascii=False)
     return ("hash", hashlib.sha256(blob.encode("utf-8")).hexdigest())
 
@@ -806,6 +810,13 @@ def paginate(
         batch = _get_embedded(data, embedded_key)
         tp, te = _page_meta(data)
         if te is not None:
+            if total_elements is not None and te != total_elements:
+                # No sort/snapshot parameter exists, so a changed total means
+                # records may have shifted across pages and been skipped.
+                raise FetchError(
+                    f"{scope} page {page}: total_elements changed from "
+                    f"{total_elements} to {te} during the walk (data changed "
+                    f"mid-run; re-run)")
             total_elements = te
         if tp is not None:
             total_pages = tp
@@ -842,8 +853,11 @@ def paginate(
         count_says_more = (
             total_elements is not None and len(records) < total_elements
         )
+        # No paging info at all: a full page may have a successor.
+        full_unpaged = (not data.get("page") and page_size > 0
+                        and len(batch) >= page_size)
 
-        if not (next_link or meta_says_more or count_says_more):
+        if not (next_link or meta_says_more or count_says_more or full_unpaged):
             break
 
         # An API that advertises more but keeps returning nothing would spin
@@ -2380,7 +2394,7 @@ def _paginate_iac(
     all_records: list[dict] = []
     page = 0
     empty_streak = 0
-    prev_batch: Optional[list] = None
+    seen: set = set()
     expected: Optional[int] = None
     pages = 0
 
@@ -2417,10 +2431,15 @@ def _paginate_iac(
         records = data.get(records_key, []) or []
         if not isinstance(records, list):
             raise FetchError(f"{scope} page {page}: '{records_key}' is not a list")
-        if page > 0 and records and records == prev_batch:
-            raise FetchError(
-                f"{scope} page {page}: repeated page (identical to page {page - 1})")
-        prev_batch = records
+        # IaC results do not change after a scan, so a record served again on
+        # a later page (unstable sort=severity) is a paging overlap.
+        ids = [_record_hash(r) for r in records]
+        repeats = sum(1 for i in ids if i in seen)
+        if repeats:
+            what = ("repeated page" if repeats == len(ids)
+                    else f"{repeats} record(s) already returned by an earlier page")
+            raise FetchError(f"{scope} page {page}: {what}")
+        seen.update(ids)
         all_records.extend(records)
         empty_streak = 0 if records else empty_streak + 1
 
@@ -2428,6 +2447,10 @@ def _paginate_iac(
         pagination = pagination if isinstance(pagination, dict) else {}
         te = pagination.get("total_elements")
         if isinstance(te, (int, float)) and not isinstance(te, bool):
+            if expected is not None and int(te) != expected:
+                raise FetchError(
+                    f"{scope} page {page}: total_elements changed from {expected} "
+                    f"to {int(te)} during the walk (data changed mid-run; re-run)")
             expected = int(te)
         tp = pagination.get("total_pages")
         if isinstance(tp, (int, float)) and not isinstance(tp, bool):
