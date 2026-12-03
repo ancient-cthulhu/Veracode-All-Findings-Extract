@@ -156,7 +156,7 @@ Text cells starting with `=`, `+`, `-`, `@`, tab or CR are prefixed with `'` (CS
 |IAC File Path / Start Line / End Line|IaC only (blank for other scan types)           |
 |Issue ID            |Veracode finding ID. Only unique per app and context, use Finding UID as a key|
 |Violates Policy     |Fails assigned policy                                            |
-|Export Notes        |Set only when a row could not be fully parsed or enriched (row kept, reason given)|
+|Export Notes        |Set only when a row could not be fully parsed or enriched, or held text the CSV encoding cannot store (written as backslash escapes, run WARNING); the row is kept and the reason given|
 
 ### Finding Identity and Location (appended at the end, existing column positions unchanged)
 
@@ -206,7 +206,7 @@ Rows sharing a UID are listed in the run summary. Two different records with one
    - A returned record whose `scan_type`, `context_type` or sandbox `context_guid` is not what was requested is not exported and fails its context (a server or proxy ignoring the filter would otherwise duplicate rows under the wrong label).
    - HTTP 404 on a findings request is `OK` only when the app's `scans` list shows no scan of that type (policy context); otherwise it is `NOT_FOUND` and the run is INCOMPLETE (a 404 can also mean no permission or a deleted context).
 4. **IaC:** gets the principal token, lists IaC scans, keeps the latest scan per asset, fetches findings per scan, matches assets to apps.
-5. **Output:** normalises each row on its own (a bad record becomes a row with `Export Notes`, the rest of the app is kept), strips HTML, computes derived fields, deep links and Finding UID, streams rows per app to a temp file, then publishes atomically and prints the completeness summary. Normalisation runs in the worker thread right after each scan-type request, so the raw API records of a context are freed before the next one is fetched; row order is unchanged.
+5. **Output:** normalises each row on its own (a bad record becomes a row with `Export Notes`, the rest of the app is kept), strips HTML, computes derived fields, deep links and Finding UID, streams rows per app to a temp file (each app's rows in one write: a failed write leaves none of them), then publishes atomically and prints the completeness summary. A malformed IaC record or links-only lookup record never aborts the export (FAILED recon row or WARNING), and console output escapes characters the console cannot print. Normalisation runs in the worker thread right after each scan-type request, so the raw API records of a context are freed before the next one is fetched; row order is unchanged.
 
 ## Performance
 

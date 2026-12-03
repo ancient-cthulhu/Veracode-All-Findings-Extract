@@ -16,6 +16,7 @@ import email.utils
 import functools
 import hashlib
 import html
+import io
 import json
 import os
 import random
@@ -715,7 +716,8 @@ def _record_identity(record: Any) -> Any:
 
 def _record_hash(record: Any) -> tuple[str, str]:
     blob = json.dumps(record, sort_keys=True, default=str, ensure_ascii=False)
-    return ("hash", hashlib.sha256(blob.encode("utf-8")).hexdigest())
+    # surrogatepass: a lone surrogate from the API must not break hashing.
+    return ("hash", hashlib.sha256(blob.encode("utf-8", "surrogatepass")).hexdigest())
 
 
 def _json_object(resp: requests.Response, where: str) -> dict:
@@ -1072,7 +1074,8 @@ def build_finding_identity(
              _s(scan_type).upper() or "UNKNOWN", _s(identity)]
     key = "|".join(parts)
     digest = hashlib.sha256(
-        json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode(
+            "utf-8", "surrogatepass")
     ).hexdigest()[:UID_HEX_LEN]
     prefix = UID_PREFIX.get(parts[2], "UNK")
     return f"{prefix}-{digest}", key
@@ -1201,7 +1204,8 @@ def _content_identity(details: dict[str, Any], scan_type: Optional[str],
             bits.append(f"{tag}:{_s(details.get(key))}")
     desc = _s(description)
     if desc:
-        bits.append("desc:" + hashlib.sha256(desc.encode("utf-8")).hexdigest()[:12])
+        bits.append("desc:" + hashlib.sha256(
+            desc.encode("utf-8", "surrogatepass")).hexdigest()[:12])
     return "content:" + "~".join(bits)
 
 
@@ -1416,7 +1420,8 @@ def _sca_identity(details: dict[str, Any], description: Any = None) -> Optional[
         # No vulnerability id: the description tells two vulnerabilities apart.
         desc = _s(description)
         if desc:
-            vuln += "~desc:" + hashlib.sha256(desc.encode("utf-8")).hexdigest()[:12]
+            vuln += "~desc:" + hashlib.sha256(
+                desc.encode("utf-8", "surrogatepass")).hexdigest()[:12]
     key = f"sca:{comp}~{vuln}"
     if _sca_is_agent(details):
         # Agent findings: distinct from upload findings, and one per manifest path.
@@ -1809,7 +1814,10 @@ def get_sca_workspaces(
         except FetchError as exc:
             return exc
 
-    with_id = [w for w in all_ws if w.get("id")]
+    with_id = [w for w in all_ws if isinstance(w, dict) and w.get("id")]
+    if len(with_id) != len(all_ws):
+        tracker.record_warning("sca-workspaces",
+                               f"{len(all_ws) - len(with_id)} workspace record(s) without an id")
     results = _map_in_order(fetch_projects, [w.get("id") for w in with_id], max_workers)
 
     total_proj = 0
@@ -1823,10 +1831,15 @@ def get_sca_workspaces(
                   f"(agent links only): {projects}")
             continue
 
+        bad = 0
         for proj in projects:
+            if not isinstance(proj, dict):
+                bad += 1
+                continue
             ps = proj.get("site_id")
-            pn = proj.get("name", "")
-            lg = (proj.get("linked_application") or {}).get("guid")
+            pn = _s(proj.get("name"))
+            linked = proj.get("linked_application")
+            lg = linked.get("guid") if isinstance(linked, dict) else None
             if ps and ws_site:
                 mapping = {"workspace_guid": ws_site, "project_id": ps, "project_name": pn}
                 key = pn.lower()
@@ -1836,6 +1849,9 @@ def get_sca_workspaces(
                 if lg:
                     ws_map[f"guid:{lg}"] = mapping
                 total_proj += 1
+        if bad:
+            tracker.record_warning(f"sca-projects[{ws_id}]",
+                                   f"{bad} malformed project record(s) skipped")
 
     print(f"  Fetched {total_proj} total SCA projects across all workspaces")
     if name_collisions:
@@ -1890,7 +1906,10 @@ def get_dynamic_analyses(
         except FetchError as exc:
             return exc
 
-    with_id = [a for a in analyses if a.get("analysis_id")]
+    with_id = [a for a in analyses if isinstance(a, dict) and a.get("analysis_id")]
+    if len(with_id) != len(analyses):
+        tracker.record_warning("dynamic-analyses",
+                               f"{len(analyses) - len(with_id)} analysis record(s) without an id")
     results = _map_in_order(fetch_scans, [a.get("analysis_id") for a in with_id],
                             max_workers)
 
@@ -1900,13 +1919,20 @@ def get_dynamic_analyses(
             tracker.record_warning(f"dynamic-analysis-scans[{a_id}]", str(scans))
             continue
 
+        bad = 0
         for scan in scans:
+            if not isinstance(scan, dict):
+                bad += 1
+                continue
             guid = scan.get("linked_platform_app_uuid")
             if guid:
                 da_map.setdefault(guid, []).append({
                     "analysis_id": a_id,
                     "analysis_name": analysis.get("name"),
                 })
+        if bad:
+            tracker.record_warning(f"dynamic-analysis-scans[{a_id}]",
+                                   f"{bad} malformed scan record(s) skipped")
     return da_map
 
 
@@ -3199,13 +3225,14 @@ class StreamingExporter:
         self._closed = False
 
     @staticmethod
-    def _open_temp(final_path: str, encoding: str, newline: Optional[str]) -> tuple[str, Any]:
+    def _open_temp(final_path: str, encoding: str, newline: Optional[str],
+                   errors: str = "strict") -> tuple[str, Any]:
         """Create an exclusive 0600 temp file next to *final_path*."""
         directory = os.path.dirname(os.path.abspath(final_path))
         fd, tmp = tempfile.mkstemp(
             prefix=os.path.basename(final_path) + ".", suffix=".tmp", dir=directory)
         try:
-            fh = os.fdopen(fd, "w", encoding=encoding, newline=newline)
+            fh = os.fdopen(fd, "w", encoding=encoding, newline=newline, errors=errors)
         except Exception:
             os.close(fd)
             raise
@@ -3217,8 +3244,9 @@ class StreamingExporter:
             self._csv_fh, fieldnames=CSV_FIELDNAMES, extrasaction="ignore")
         self._csv_writer.writeheader()
 
+        # Recon rows carry names and error text; never fail on an odd character.
         self._recon_tmp, self._recon_fh = self._open_temp(
-            self.recon_path, self._encoding, "")
+            self.recon_path, self._encoding, "", errors="backslashreplace")
         self._recon_writer = csv.DictWriter(
             self._recon_fh, fieldnames=RECON_FIELDNAMES, extrasaction="ignore")
         self._recon_writer.writeheader()
@@ -3318,11 +3346,67 @@ class StreamingExporter:
                     f"a consumer keyed on Finding UID would keep only one of them")
 
             rows.sort(key=_sort_key)
+            self._write_rows(rows, batch.app_name)
             for row in rows:
-                self._csv_writer.writerow(
-                    row if self.raw_cells else _csv_safe_row(row, CSV_FIELDNAMES))
                 self.by_scan_type[str(row.get("Scan Type"))] += 1
             self.rows_written += len(rows)
+
+    def _render(self, rows: list[dict[str, Any]]) -> str:
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=CSV_FIELDNAMES, extrasaction="ignore")
+        for row in rows:
+            writer.writerow(row if self.raw_cells else _csv_safe_row(row, CSV_FIELDNAMES))
+        return buf.getvalue()
+
+    def _write_rows(self, rows: list[dict[str, Any]], app_name: Optional[str]) -> None:
+        """Write one batch in one piece: all of its rows or none of them.
+
+        A failed write is rolled back, so the published CSV never holds part
+        of an application and rows_written always matches the file.
+        """
+        fh = self._csv_fh
+        data = self._render(rows)
+        pos = fh.tell()
+        try:
+            try:
+                fh.write(data)
+            except UnicodeEncodeError:
+                fh.seek(pos)
+                fh.truncate()
+                fh.write(self._render(self._escape_unencodable(rows, app_name)))
+        except BaseException:
+            fh.seek(pos)
+            fh.truncate()
+            raise
+
+    def _escape_unencodable(self, rows: list[dict[str, Any]],
+                            app_name: Optional[str]) -> list[dict[str, Any]]:
+        """Copies of *rows* with text the CSV encoding cannot hold (e.g. a lone
+        surrogate from the API) written as backslash escapes, with a note."""
+        enc = self._encoding
+        out: list[dict[str, Any]] = []
+        hit = 0
+        for row in rows:
+            fixed: dict[str, Any] = {}
+            for key, val in row.items():
+                if isinstance(val, str):
+                    try:
+                        val.encode(enc)
+                    except UnicodeEncodeError:
+                        fixed[key] = val.encode(enc, "backslashreplace").decode(enc)
+            if fixed:
+                hit += 1
+                note = "UNENCODABLE_TEXT: characters written as backslash escapes"
+                prior = fixed.get("Export Notes", row.get("Export Notes"))
+                fixed["Export Notes"] = f"{prior}; {note}" if prior else note
+                row = {**row, **fixed}
+            out.append(row)
+        if hit:
+            self.tracker.record_warning(
+                f"csv[{app_name or '?'}]",
+                f"{hit} row(s) had text the CSV encoding cannot hold; written as "
+                f"backslash escapes (see Export Notes)")
+        return out
 
     def write_recon(self, rows: list[dict[str, Any]]) -> None:
         if not rows:
@@ -3503,6 +3587,15 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 # ---------------------------------------------------------------------------
 
 def main() -> int:
+    # A redirected Windows stdout is cp1252: a tenant name it cannot encode
+    # must print as an escape, not raise inside a worker and drop its rows.
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        try:
+            if reconfigure:
+                reconfigure(errors="backslashreplace")
+        except (ValueError, io.UnsupportedOperation):
+            pass
     try:
         return _main()
     except VeracodeAPISigningException as exc:
@@ -3603,18 +3696,26 @@ def _main() -> int:
             print("=" * 70)
             print("  FETCHING SCA WORKSPACE MAPPINGS")
             print("=" * 70)
-            sca_map = get_sca_workspaces(session, args.sleep, rate_limiter, tracker,
-                                         max_workers=args.max_workers,
-                                         ca_cert=args.ca_cert)
+            try:
+                sca_map = get_sca_workspaces(session, args.sleep, rate_limiter, tracker,
+                                             max_workers=args.max_workers,
+                                             ca_cert=args.ca_cert)
+            except Exception as exc:  # links only: never abort the export
+                tracker.record_warning("sca-workspaces", f"{type(exc).__name__}: {exc}")
+                print(f"    WARNING: SCA workspace lookup failed (agent links only): {exc}")
             print("=" * 70 + "\n")
 
         if fetch_api_findings and fetch_da_links:
             print("=" * 70)
             print("  FETCHING DYNAMIC ANALYSIS MAPPINGS")
             print("=" * 70)
-            da_map = get_dynamic_analyses(session, args.sleep, rate_limiter, tracker,
-                                          max_workers=args.max_workers,
-                                          ca_cert=args.ca_cert)
+            try:
+                da_map = get_dynamic_analyses(session, args.sleep, rate_limiter, tracker,
+                                              max_workers=args.max_workers,
+                                              ca_cert=args.ca_cert)
+            except Exception as exc:  # links only: never abort the export
+                tracker.record_warning("dynamic-analyses", f"{type(exc).__name__}: {exc}")
+                print(f"    WARNING: Dynamic Analysis lookup failed (links only): {exc}")
             if da_map:
                 total_da = sum(len(v) for v in da_map.values())
                 print(f"  Found {total_da} Dynamic Analyses across {len(da_map)} applications")
@@ -3823,52 +3924,62 @@ def _main() -> int:
                     unmatched: list[str] = []
 
                     for rec in iac_records:
-                        asset = rec.get("asset_name", "")
-                        info = app_by_name.get(asset)
-                        if not info:
-                            canonical = app_name_lc.get(asset.lower())
-                            if canonical:
-                                info = app_by_name[canonical]
+                        asset = _s(rec.get("asset_name"))
+                        # One bad record (odd asset name, unwritable cell) must not
+                        # abort the export: it becomes a FAILED recon row.
+                        try:
+                            info = app_by_name.get(asset)
+                            if not info:
+                                canonical = app_name_lc.get(asset.lower())
+                                if canonical:
+                                    info = app_by_name[canonical]
 
-                        matched = bool(info)
-                        if info:
-                            matched_name = info["profile"].get("name", asset)
-                        else:
-                            sid = rec.get("scan_id", asset)
-                            unmatched.append(asset)
-                            info = {"guid": str(sid),
-                                    "profile": {"name": asset,
-                                                "business_unit": {"name": "Unknown"},
-                                                "teams": []}}
-                            matched_name = asset
+                            matched = bool(info)
+                            if info:
+                                matched_name = info["profile"].get("name") or asset
+                            else:
+                                sid = rec.get("scan_id", asset)
+                                unmatched.append(asset)
+                                info = {"guid": str(sid),
+                                        "profile": {"name": asset,
+                                                    "business_unit": {"name": "Unknown"},
+                                                    "teams": []}}
+                                matched_name = asset
 
-                        iac_apps += 1
-                        batch = []
-                        for iac_finding in rec.get("detailed_findings", []):
-                            try:
-                                batch.append(normalize_iac_finding(
-                                    iac_finding, rec, matched_name,
-                                    info["guid"], info["profile"]))
-                            except Exception as exc:
-                                tracker.record_failure(
-                                    f"normalize-iac[{matched_name}]",
-                                    f"{type(exc).__name__}: {exc}")
-                            iac_count += 1
-                        recon_row = rec.get("_recon")
-                        if isinstance(recon_row, dict):
-                            recon_row = dict(recon_row)
-                            if matched and info.get("guid"):
-                                recon_row["Application GUID"] = info["guid"]
-                            if iac_filtered:
-                                kept = sum(1 for r in batch
-                                           if _row_passes_filters(r, args.status, filters))
-                                note = (f"client-side filters ({iac_filtered}): kept "
-                                        f"{kept} of {len(batch)}")
-                                recon_row["Detail"] = "; ".join(
-                                    x for x in (recon_row.get("Detail"), note) if x)
-                            exporter.write_recon([recon_row])
-                        exporter.write_batch(batch)
-                        findings_retrieved += len(batch)
+                            iac_apps += 1
+                            batch = []
+                            for iac_finding in rec.get("detailed_findings", []):
+                                try:
+                                    batch.append(normalize_iac_finding(
+                                        iac_finding, rec, matched_name,
+                                        info["guid"], info["profile"]))
+                                except Exception as exc:
+                                    tracker.record_failure(
+                                        f"normalize-iac[{matched_name}]",
+                                        f"{type(exc).__name__}: {exc}")
+                                iac_count += 1
+                            recon_row = rec.get("_recon")
+                            if isinstance(recon_row, dict):
+                                recon_row = dict(recon_row)
+                                if matched and info.get("guid"):
+                                    recon_row["Application GUID"] = info["guid"]
+                                if iac_filtered:
+                                    kept = sum(1 for r in batch
+                                               if _row_passes_filters(r, args.status, filters))
+                                    note = (f"client-side filters ({iac_filtered}): kept "
+                                            f"{kept} of {len(batch)}")
+                                    recon_row["Detail"] = "; ".join(
+                                        x for x in (recon_row.get("Detail"), note) if x)
+                            exporter.write_batch(batch)
+                            findings_retrieved += len(batch)
+                            if isinstance(recon_row, dict):
+                                exporter.write_recon([recon_row])
+                        except Exception as exc:
+                            detail = f"{type(exc).__name__}: {exc}"
+                            tracker.record_failure(f"iac-merge[{asset}]", detail)
+                            print(f"    ERROR merging IaC asset {asset}: {detail}")
+                            exporter.write_recon([_iac_recon_row(
+                                asset, rec.get("scan_id", ""), None, 0, 0, "FAILED", detail)])
 
                     print(f"\n  Processed {iac_apps} IaC assets")
                     print(f"  Added {iac_count} individual IaC findings")
@@ -3976,7 +4087,7 @@ def _main() -> int:
             print(f"    ... and {len(tracker.mismatches) - 40} more")
 
     if tracker.warnings:
-        print("\n  WARNINGS (deep links only; rows and counts are unaffected):")
+        print("\n  WARNINGS (no rows lost; links or cell text only):")
         for w in tracker.warnings[:20]:
             print(f"    - {w['scope']}: {w['detail'][:160]}")
 
