@@ -747,6 +747,7 @@ def paginate(
     max_pages: int = MAX_PAGES_SAFETY_CAP,
     on_page: Optional[Any] = None,
     empty_on_404: bool = True,
+    allow_repeats: bool = False,
 ) -> tuple[list[dict], Optional[int], int]:
     """Walk every page of a Veracode HAL collection.
 
@@ -772,6 +773,9 @@ def paginate(
     A 404 on page 0 means "no data" unless *empty_on_404* is False, in which
     case it is a FetchError (used for the application list, where a 404 means
     a wrong base URL or path rather than an empty tenant).
+
+    With *allow_repeats* a repeated record is returned instead of raising;
+    the caller de-duplicates and reports it (sandbox list).
 
     Returns ``(records, total_elements_reported, pages_fetched)``.
     Raises FetchError if any page could not be retrieved or is inconsistent.
@@ -829,7 +833,12 @@ def paginate(
         if tp is not None:
             total_pages = tp
 
-        if batch:
+        if batch and allow_repeats:
+            records.extend(batch)
+            empty_streak = 0
+            if on_page:
+                on_page(page, batch, len(records), total_elements)
+        elif batch:
             ids = [_record_identity(r) for r in batch]
             repeats = sum(1 for i in ids if i in seen_ids)
             if repeats == len(ids):
@@ -1160,11 +1169,14 @@ def extract_location(details: dict[str, Any], scan_type: Optional[str]) -> dict[
     return out
 
 
-def _content_identity(details: dict[str, Any], scan_type: Optional[str]) -> str:
+def _content_identity(details: dict[str, Any], scan_type: Optional[str],
+                      description: Any = None) -> str:
     """Fallback identity when a finding arrives without an issue_id.
 
     Not expected for Findings API data, but a blank issue_id would otherwise
-    collapse every such finding in an app onto one UID.
+    collapse every such finding in an app onto one UID. The call site
+    (attack_vector, relative_location) and the description are added when
+    present: two flaws of one CWE on one line differ only there.
     """
     loc = extract_location(details, scan_type)
     bits = [
@@ -1173,7 +1185,41 @@ def _content_identity(details: dict[str, Any], scan_type: Optional[str]) -> str:
         _s(loc.get("Component ID")),
         _s(loc.get("Location Detail")),
     ]
+    for tag, key in (("av", "attack_vector"), ("rl", "relative_location")):
+        if not _blank(details.get(key)):
+            bits.append(f"{tag}:{_s(details.get(key))}")
+    desc = _s(description)
+    if desc:
+        bits.append("desc:" + hashlib.sha256(desc.encode("utf-8")).hexdigest()[:12])
     return "content:" + "~".join(bits)
+
+
+def _finding_scan_type(finding: dict[str, Any]) -> Any:
+    """The record's scan_type, else the single type the request asked for."""
+    return finding.get("scan_type") or finding.get("_requested_scan_type")
+
+
+def _finding_identity(finding: dict[str, Any]) -> tuple[str, str]:
+    """``(Finding UID, Finding Key)`` of an API finding.
+
+    Shared by normalize_finding and the salvage path, so a record that
+    fails to normalise keeps the UID it gets when it normalises.
+    """
+    scan_type = _finding_scan_type(finding)
+    details = finding.get("finding_details")
+    details = details if isinstance(details, dict) else {}
+    identity = (_sca_identity(details, finding.get("description"))
+                if scan_type == "SCA" else None)
+    if identity is None:
+        issue_id = finding.get("issue_id")
+        identity = (issue_id if not _blank(issue_id)
+                    else _content_identity(details, scan_type, finding.get("description")))
+    return build_finding_identity(
+        finding.get("_app_guid"),
+        finding.get("_sandbox_guid") or CONTEXT_POLICY,
+        scan_type,
+        identity,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1371,7 +1417,7 @@ def _sca_identity(details: dict[str, Any], description: Any = None) -> Optional[
 def normalize_finding(finding: dict[str, Any]) -> dict[str, Any]:
     """Normalise a raw API finding record into the common CSV schema."""
     app_profile = finding.get("_app_profile") or {}
-    scan_type = finding.get("scan_type")
+    scan_type = _finding_scan_type(finding)
     original_scan_type = scan_type
     details = finding.get("finding_details") or {}
 
@@ -1409,18 +1455,7 @@ def normalize_finding(finding: dict[str, Any]) -> dict[str, Any]:
     app_id = finding.get("_app_id")
     app_oid = finding.get("_app_oid")
 
-    issue_id = finding.get("issue_id")
-    identity = (_sca_identity(details, finding.get("description"))
-                if original_scan_type == "SCA" else None)
-    if identity is None:
-        identity = (issue_id if not _blank(issue_id)
-                    else _content_identity(details, original_scan_type))
-    finding_uid, finding_key = build_finding_identity(
-        app_guid,
-        finding.get("_sandbox_guid") or CONTEXT_POLICY,
-        original_scan_type,
-        identity,
-    )
+    finding_uid, finding_key = _finding_identity(finding)
     location = extract_location(details, original_scan_type)
 
     return {
@@ -1467,15 +1502,13 @@ def normalize_iac_finding(
     app_name: str,
     app_guid: str,
     app_profile: Optional[dict[str, Any]],
-    app_key: Optional[str] = None,
 ) -> dict[str, Any]:
     """Normalise a detailed IaC finding into the common CSV schema.
 
-    *app_key* is the application component of the Finding UID. For an IaC
-    asset matched to an application profile it is the application GUID. For
-    an unmatched asset the caller passes ``iac-asset:<name>`` because the
-    placeholder Application ID is the scan_id, which changes every scan and
-    would make the UID unstable.
+    The Finding UID is keyed on the asset (``iac-asset:<asset name>``, exact
+    case, plus asset type and scan type), never on the matched application:
+    two assets that match one app must not share UIDs, and creating or
+    renaming an app profile must not re-key the asset's findings.
     """
     sev_str = str(finding.get("severity", "unknown")).lower()
     sev_level, sev_label = IAC_SEVERITY_MAP.get(sev_str, (0, "Informational"))
@@ -1507,13 +1540,16 @@ def normalize_iac_finding(
 
     # IaC has no platform issue_id. The exported "Issue ID" is the rule or
     # CVE id, which repeats across files and scans. Identity is therefore
-    # built from what makes the finding distinct: every file path, the line
-    # span, rule id, finding id and type. scan_id is deliberately excluded
-    # so the same finding keeps the same UID from one scan to the next.
+    # built from what makes the finding distinct: the asset (name, type and
+    # scan type), every file path, the line span, rule id, finding id and
+    # type. scan_id is deliberately excluded so the same finding keeps the
+    # same UID from one scan to the next.
     all_paths = (
         ";".join(str(p) for p in raw_path) if isinstance(raw_path, list) else _s(raw_path)
     )
+    asset = _s(iac_record.get("asset_name")) or f"id:{_s(iac_record.get('asset_id'))}"
     iac_parts = [
+        _s(iac_record.get("asset_type")).lower(), _s(iac_record.get("scan_type")).lower(),
         all_paths, f"{_s(start_line)}-{_s(end_line)}",
         _s(rule_id), _s(finding_id), _s(finding_type).lower(),
     ]
@@ -1525,7 +1561,7 @@ def normalize_iac_finding(
     if resource:
         iac_parts.append(f"res:{resource}")
     finding_uid, finding_key = build_finding_identity(
-        app_key or app_guid, CONTEXT_IAC, "IAC", "~".join(iac_parts),
+        f"iac-asset:{asset}", CONTEXT_IAC, "IAC", "~".join(iac_parts),
     )
 
     return {
@@ -1659,6 +1695,7 @@ def get_sandboxes(
             tracker=tracker,
             page_size=DEFAULT_PAGE_SIZE,
             timeout=60,
+            allow_repeats=True,
         )
     except FetchError as exc:
         tracker.record_failure(scope, str(exc))
@@ -1681,6 +1718,17 @@ def get_sandboxes(
         problems.append(("FAILED", f"{lost} sandbox record(s) without a guid; "
                                    f"their findings were not requested"))
         tracker.record_failure(scope, problems[-1][1])
+    # One context per sandbox GUID (GUIDs compare case-insensitively): a GUID
+    # listed twice must not be fetched and exported twice.
+    unique: dict[str, dict[str, Any]] = {}
+    for s in with_guid:
+        unique.setdefault(_s(s.get("guid")).lower(), s)
+    if len(unique) != len(with_guid):
+        problems.append(("FAILED", f"{len(with_guid) - len(unique)} repeated sandbox "
+                                   f"GUID(s) in the list (list changed mid-walk?); "
+                                   f"each sandbox was fetched once"))
+        tracker.record_failure(scope, problems[-1][1])
+    with_guid = list(unique.values())
     if not problems:
         return with_guid, None
     print(f"    ! {scope}: " + "; ".join(d for _, d in problems))
@@ -1946,6 +1994,36 @@ def _fetch_findings_context(
         print(f"    FAILED {scope}: {exc}")
         return [], recon
 
+    # Records of a type or context that was not requested (a server or proxy
+    # ignoring scan_type / context) would be written under the wrong label
+    # and duplicate the rows of the request they belong to.
+    wanted = set(_parse_requested_scan_types(scan_type))
+    want_ctx = "SANDBOX" if sandbox_guid else "APPLICATION"
+    rejected: CollCounter = CollCounter()
+    accepted: list[dict[str, Any]] = []
+    for finding in findings:
+        if isinstance(finding, dict):
+            got = _s(finding.get("scan_type")).upper()
+            ctype = _s(finding.get("context_type")).upper()
+            cguid = _s(finding.get("context_guid")).lower()
+            if got and wanted and got not in wanted:
+                rejected[f"scan_type {got}"] += 1
+                continue
+            if ctype and ctype != want_ctx:
+                rejected[f"context_type {ctype}"] += 1
+                continue
+            # Only sandbox GUIDs are compared: the spec does not say what a
+            # policy record's context_guid holds.
+            if sandbox_guid and cguid and cguid != _s(sandbox_guid).lower():
+                rejected["context_guid of another sandbox"] += 1
+                continue
+            if not got and len(wanted) == 1:
+                # No scan_type on the record: use the (single) requested type.
+                finding["_requested_scan_type"] = next(iter(wanted))
+        accepted.append(finding)
+    retrieved = len(findings)
+    findings = accepted
+
     for finding in findings:
         finding["_app_name"] = app_name
         finding["_app_guid"] = app_guid
@@ -1956,7 +2034,7 @@ def _fetch_findings_context(
         finding["_app_oid"] = app_oid
 
     recon["Expected (API total_elements)"] = "" if expected is None else expected
-    recon["Retrieved"] = len(findings)
+    recon["Retrieved"] = retrieved
     recon["Pages Fetched"] = pages
 
     if pages == 0:
@@ -1975,11 +2053,19 @@ def _fetch_findings_context(
             tracker.record_failure(scope, recon["Detail"])
             print(f"    ! NOT_FOUND {scope}: HTTP 404")
 
-    if expected is not None and expected != len(findings):
-        tracker.record_mismatch(scope, expected, len(findings))
+    if expected is not None and expected != retrieved:
+        tracker.record_mismatch(scope, expected, retrieved)
         recon["Status"] = "MISMATCH"
-        recon["Detail"] = f"API reported {expected}, retrieved {len(findings)}"
-        print(f"    ! MISMATCH {scope}: expected {expected}, got {len(findings)}")
+        recon["Detail"] = f"API reported {expected}, retrieved {retrieved}"
+        print(f"    ! MISMATCH {scope}: expected {expected}, got {retrieved}")
+
+    if rejected:
+        detail = (f"{sum(rejected.values())} record(s) not exported, not what was "
+                  f"requested: " + ", ".join(f"{k} x{n}" for k, n in sorted(rejected.items())))
+        tracker.record_failure(scope, detail)
+        recon["Status"] = "FAILED"
+        recon["Detail"] = f"{recon['Detail']}; {detail}" if recon["Detail"] else detail
+        print(f"    ! FAILED {scope}: {detail}")
 
     if sca_policy_filter:
         # Only the note here: the rows are dropped with the other client-side
@@ -2797,7 +2883,7 @@ def _finding_key(row: dict[str, Any]) -> tuple:
     return (
         row.get("_app_guid"),
         row.get("_sandbox_guid"),
-        row.get("scan_type"),
+        _finding_scan_type(row),
         row.get("issue_id"),
     )
 
@@ -2859,7 +2945,7 @@ def safe_normalize(
         detail = f"issue_id={finding.get('issue_id', '?')}: {type(exc).__name__}: {exc}"
         tracker.record_failure(scope, detail)
 
-        salvage = {k: None for k in CSV_FIELDNAMES}
+        salvage: dict[str, Any] = {k: None for k in CSV_FIELDNAMES}
         for key, src in (
             ("Application Name", "_app_name"), ("Application ID", "_app_guid"),
             ("Sandbox Name", "_sandbox_name"), ("Issue ID", "issue_id"),
@@ -2870,12 +2956,8 @@ def safe_normalize(
             except Exception:
                 pass
         try:
-            salvage["Finding UID"], salvage["Finding Key"] = build_finding_identity(
-                finding.get("_app_guid"),
-                finding.get("_sandbox_guid") or CONTEXT_POLICY,
-                finding.get("scan_type"),
-                finding.get("issue_id"),
-            )
+            salvage["Scan Type"] = _finding_scan_type(finding)
+            salvage["Finding UID"], salvage["Finding Key"] = _finding_identity(finding)
         except Exception:
             pass
         salvage["Export Notes"] = f"NORMALIZATION_FAILED: {type(exc).__name__}: {exc}"[:400]
@@ -2962,6 +3044,8 @@ class PreparedBatch:
         self._dedup = dedup
         self._raw_json = raw_json
         self._seen: set = set()
+        # Finding UID -> content hash, for records without an issue_id (SCA).
+        self._seen_uid: dict[str, tuple] = {}
         self.rows: list[dict[str, Any]] = []
         self.raw_lines: list[str] = []
         self.retrieved = 0
@@ -2976,30 +3060,50 @@ class PreparedBatch:
         """Findings retrieved (before dedup and --status filtering)."""
         return self.retrieved
 
+    def _drop_duplicate(self, key: tuple) -> bool:
+        """Count one duplicate; True when --dedup drops it."""
+        self.duplicates += 1
+        if len(self.duplicate_samples) < 20:
+            self.duplicate_samples.append(key)
+        if self._dedup:
+            self.duplicates_removed += 1
+            return True
+        self.retained_dups += 1
+        return False
+
     def add(self, raw_findings: list[dict[str, Any]]) -> None:
         for finding in raw_findings:
             self.retrieved += 1
             if self._raw_json:
                 self.raw_lines.append(json.dumps(finding, default=str) + "\n")
             is_dict = isinstance(finding, dict)
-            if self.app_name is None and is_dict and finding.get("_app_name"):
-                self.app_name = finding.get("_app_name")
+            if self.app_name is None and is_dict:
+                # API records carry _app_name; IaC rows arrive normalised.
+                self.app_name = finding.get("_app_name") or finding.get("Application Name")
             # Only findings with a real issue_id can be compared: SCA
             # findings may carry issue_id=null, and keying those on None
             # made every one of them a "duplicate" of the first.
-            if is_dict and not _blank(finding.get("issue_id")):
+            has_issue = is_dict and not _blank(finding.get("issue_id"))
+            if has_issue:
                 key = _finding_key(finding)
                 if key in self._seen:
-                    self.duplicates += 1
-                    if len(self.duplicate_samples) < 20:
-                        self.duplicate_samples.append(key)
-                    if self._dedup:
-                        self.duplicates_removed += 1
+                    if self._drop_duplicate(key):
                         continue
-                    self.retained_dups += 1
                 self._seen.add(key)
 
             row = safe_normalize(finding, self._tracker)
+            uid = row.get("Finding UID")
+            if is_dict and not has_issue and uid:
+                # No issue_id: the same record twice has the same UID and the
+                # same API fields. Same UID, other content is a collision,
+                # never dropped (reported by write_batch).
+                digest = _record_hash({k: v for k, v in finding.items()
+                                       if not str(k).startswith("_")})
+                if self._seen_uid.get(uid) == digest:
+                    if self._drop_duplicate((finding.get("_app_guid"),
+                                             finding.get("_sandbox_guid"), uid)):
+                        continue
+                self._seen_uid.setdefault(uid, digest)
             if not _row_passes_filters(row, self._status_filter, self._filters):
                 self.filtered_out += 1
                 continue
@@ -3712,11 +3816,10 @@ def _main() -> int:
                             if canonical:
                                 info = app_by_name[canonical]
 
+                        matched = bool(info)
                         if info:
                             matched_name = info["profile"].get("name", asset)
-                            uid_app_key = info["guid"]
                         else:
-                            uid_app_key = f"iac-asset:{str(asset).strip().lower()}"
                             sid = rec.get("scan_id", asset)
                             unmatched.append(asset)
                             info = {"guid": str(sid),
@@ -3731,8 +3834,7 @@ def _main() -> int:
                             try:
                                 batch.append(normalize_iac_finding(
                                     iac_finding, rec, matched_name,
-                                    info["guid"], info["profile"],
-                                    app_key=uid_app_key))
+                                    info["guid"], info["profile"]))
                             except Exception as exc:
                                 tracker.record_failure(
                                     f"normalize-iac[{matched_name}]",
@@ -3741,7 +3843,7 @@ def _main() -> int:
                         recon_row = rec.get("_recon")
                         if isinstance(recon_row, dict):
                             recon_row = dict(recon_row)
-                            if info.get("guid") and uid_app_key == info["guid"]:
+                            if matched and info.get("guid"):
                                 recon_row["Application GUID"] = info["guid"]
                             if iac_filtered:
                                 kept = sum(1 for r in batch
@@ -3781,7 +3883,7 @@ def _main() -> int:
     print("  DUPLICATE ANALYSIS")
     print("=" * 70)
     print(f"  Duplicate finding identities "
-          f"(app+context+scan_type+issue_id): {exporter.duplicates_seen}")
+          f"(app+context+scan_type+issue_id, or UID+content): {exporter.duplicates_seen}")
     for key in exporter.duplicate_samples[:5]:
         print(f"    {key}")
     if exporter.duplicates_removed:
