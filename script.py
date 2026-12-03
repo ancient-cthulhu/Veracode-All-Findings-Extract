@@ -2851,6 +2851,12 @@ def _iac_date(value: Any) -> Any:
     return value
 
 
+def _id_order(value: Any) -> tuple:
+    """Sort key for ids: numbers in numeric order (9 before 10), then text."""
+    text = _s(value)
+    return (0, int(text), "") if text.isascii() and text.isdigit() else (1, 0, text)
+
+
 def latest_iac_scans(scans: list[dict[str, Any]],
                      problems: Optional[list[str]] = None) -> list[dict[str, Any]]:
     """Keep only the newest scan per (asset, asset type, scan type).
@@ -2893,7 +2899,7 @@ def latest_iac_scans(scans: list[dict[str, Any]],
                     f"{bad[:3]}; kept all {len(idxs)} scans")
             continue
         keep.add(max(zip(whens, idxs),
-                     key=lambda p: (p[0], _s(scans[p[1]].get("scan_id"))))[1])
+                     key=lambda p: (p[0], _id_order(scans[p[1]].get("scan_id"))))[1])
     return [s for i, s in enumerate(scans) if i in keep]
 
 
@@ -3036,7 +3042,7 @@ def _fetch_iac_data_live(
     # as_completed yields in thread-completion order; sort so the IaC block
     # of the CSV is reproducible run to run.
     detailed_records.sort(key=lambda r: (_s(r.get("asset_name")).lower(),
-                                         _s(r.get("asset_name")), _s(r.get("scan_id"))))
+                                         _s(r.get("asset_name")), _id_order(r.get("scan_id"))))
 
     total_findings = sum(len(r.get("detailed_findings", [])) for r in detailed_records)
     print(f"\n  Fetched {len(detailed_records)} IaC scans with {total_findings} total findings")
@@ -3185,14 +3191,11 @@ def _sort_key(row: dict[str, Any]) -> tuple:
     def s(v: Any) -> str:
         return "" if v is None else str(v)
 
-    def issue(v: Any) -> tuple:
-        # Numeric issue ids in numeric order (9 before 10), then text ids.
-        text = s(v).strip()
-        return (0, int(text), "") if text.isascii() and text.isdigit() else (1, 0, text)
+    # Numeric issue ids in numeric order (9 before 10), then text ids.
     # Finding UID is the final tie-breaker. IaC rows share Issue IDs (rule
     # or CVE id), so without it their relative order was not deterministic.
     return (s(row.get("Application Name")), s(row.get("Sandbox Name")),
-            s(row.get("Scan Type")), issue(row.get("Issue ID")),
+            s(row.get("Scan Type")), _id_order(row.get("Issue ID")),
             s(row.get("Finding UID")))
 
 
