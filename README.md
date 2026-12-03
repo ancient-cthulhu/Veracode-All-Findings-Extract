@@ -7,8 +7,8 @@ Exports Veracode findings for all scan types (SAST, DAST, SCA and SCA Agent, Man
 - **Concurrent:** thread pool with a bounded window, so memory stays flat on any tenant size
 - **Rate limited:** shared token bucket. A 429 on any thread pauses all threads
 - **Retries:** exponential backoff with jitter, honours `Retry-After` (up to 300 s; a longer one fails the request), on 429/5xx/timeouts. TLS, URL and header errors fail at once
-- **Completeness checks:** every run ends `COMPLETE` or `INCOMPLETE` and exits non-zero if data is missing, including repeated or duplicated API pages and pages that come back empty while the API says more exist
-- **Reconciliation CSV:** expected vs retrieved count per app/context/scan type and per IaC scan
+- **Completeness checks:** every run ends `COMPLETE` or `INCOMPLETE` and exits non-zero if data is missing, including repeated or duplicated API pages, pages that come back empty while the API says more exist, a `total_elements` that changes during a walk, an unexpected 404, and two rows sharing a Finding UID
+- **Reconciliation CSV:** expected vs retrieved count per app/context/scan type, per sandbox list problem and per IaC scan
 - **Safe output:** atomic write, deterministic row order, a malformed finding never kills the export, spreadsheet formulas in cells are neutralised
 - **Finding UID:** tenant-wide unique, stable ID per finding
 - **Filters:** app, scan type, severity, CWE, status, policy, sandboxes
@@ -16,8 +16,8 @@ Exports Veracode findings for all scan types (SAST, DAST, SCA and SCA Agent, Man
 ## Prerequisites
 
 **Credentials** (one of):
-- API Service Account with **Results API** role (recommended, org-wide)
-- User Account with **Reviewer** or **Security Lead** role (assigned teams only)
+- API Service Account with **Results API** role. Team-scoped: it sees its teams' apps only, unless the account also has **No Team Restrictions**
+- User Account with **Reviewer** or **Security Lead** role (Reviewer: assigned teams only)
 
 ```ini
 # Mac/Linux: ~/.veracode/credentials   Windows: C:\Users\<username>\.veracode\credentials
@@ -62,11 +62,11 @@ After any run, check the reconciliation CSV for rows where Status is `MISMATCH` 
 |`--app-name`       |None    |Comma-separated app names (exact match)              |
 |`--app-guid`       |None    |Single application GUID (IaC limited to that app)    |
 |`--scan-type`      |All     |STATIC, DYNAMIC, MANUAL, SCA, IAC (comma-separated)  |
-|`--severity`       |None    |Exact severity (0-5)                                 |
-|`--severity-gte`   |None    |Minimum severity (0-5)                               |
-|`--cwe`            |None    |CWE ID(s), comma-separated                           |
+|`--severity`       |None    |Exact severity (0-5). IaC: applied to the mapped severity |
+|`--severity-gte`   |None    |Minimum severity (0-5). IaC: applied to the mapped severity|
+|`--cwe`            |None    |CWE ID(s), comma-separated. Excludes IaC rows (no CWE)|
 |`--status`         |None    |OPEN or CLOSED (applied client-side)                 |
-|`--violates-policy`|False   |Only findings that fail policy (SCA: filtered client-side, the parameter is not valid for SCA)|
+|`--violates-policy`|False   |Only findings that fail policy (SCA: filtered client-side, the parameter is not valid for SCA). Excludes IaC rows (no policy result)|
 |`--include-sandbox`|False   |Include sandbox findings                             |
 |`--max-apps`       |None    |Limit apps processed (testing). Must be 1 or more    |
 |`--iac-all-scans`  |False   |IaC: export every historical scan per asset (default: latest scan only)|
@@ -118,14 +118,14 @@ Use the exit code to gate pipelines. Auth failures (401/403) are fatal, never re
 
 Fetched on every run unless excluded with `--scan-type`. No browser cookies needed: the script exchanges your HMAC credentials for a short-lived token (`/api/authn/v2/principal`) and refreshes it automatically if it expires mid-run. IaC assets are matched to applications by name (case-insensitive). Unmatched assets are still exported under a placeholder app entry.
 
-The scan list is the full scan history, so by default only the latest scan per asset (asset ID or name, asset type, scan type, by `scanned_at`) is exported; older scans would repeat every finding as OPEN. `--iac-all-scans` keeps the history. Each IaC scan gets a reconciliation row (`Context` = `iac-scan:<scan id>`, expected = `pagination.total_elements` when the API reports it). IaC rows are ordered by asset name and scan ID.
+The scan list is the full scan history, so by default only the latest scan per asset (asset ID, or name when a record has no ID, asset type, scan type, by `scanned_at`; ties go to the highest scan ID) is exported; older scans would repeat every finding as OPEN. If an asset has a `scanned_at` the script cannot read, all its scans are exported and the run is INCOMPLETE (it never guesses). `--iac-all-scans` keeps the history. Each IaC scan gets a reconciliation row (`Context` = `iac-scan:<scan id>`, expected = `pagination.total_elements` when the API reports it); a failed or 404 scan list gets an `iac-scans` row. `--severity`/`--severity-gte` apply to IaC rows, `--cwe`/`--violates-policy` exclude them; filtered rows are noted in the IaC row's Detail. IaC rows are ordered by asset name and scan ID.
 
 ## Output Files
 
 |File                                        |Contents                                       |
 |--------------------------------------------|-----------------------------------------------|
 |`<output>.csv`                              |One row per finding, sorted deterministically so runs can be diffed. Written to a private temp file (`mkstemp`, mode 0600) in the same folder and moved into place atomically, so a failed run never leaves a partial file. If the destination is locked (open in Excel) the move is retried a few times, then the run exits 1 and prints the temp file path|
-|`<output>_reconciliation_<timestamp>.csv`   |Per app/context/scan type and per IaC scan: expected vs retrieved count, Status `OK`/`MISMATCH`/`FAILED`/`SKIPPED`. `SKIPPED` = request not sent because it could only be empty (reason in Detail). Any `MISMATCH` or `FAILED` row means that context is incomplete|
+|`<output>_reconciliation_<timestamp>.csv`   |Per app/context/scan type and per IaC scan: expected vs retrieved count, Status `OK`/`MISMATCH`/`FAILED`/`NOT_FOUND`/`SKIPPED`. `SKIPPED` = request not sent because it could only be empty (reason in Detail). `NOT_FOUND` = HTTP 404 where findings may exist. `Context=sandboxes` = the app's sandbox list failed, was short, 404 or had a sandbox without a GUID. Any `MISMATCH`, `FAILED` or `NOT_FOUND` row means that context is incomplete. The run summary counts rows per status|
 |`<output>_raw_<timestamp>.jsonl`            |Only with `--raw-json`, next to `--output`. Full API response per finding|
 
 Text cells starting with `=`, `+`, `-`, `@`, tab or CR are prefixed with `'` (CSV formula injection); numbers are never changed. Pass `--raw-cells` when a program, not a spreadsheet, reads the CSV.
@@ -136,19 +136,19 @@ Text cells starting with `=`, `+`, `-`, `@`, tab or CR are prefixed with `'` (CS
 |--------------------|-----------------------------------------------------------------|
 |Application Name / ID|App name and GUID                                               |
 |Sandbox Name        |Blank for policy scans and IaC                                   |
-|Custom Severity Name|Very High, High, Medium, Low, Very Low, Informational            |
+|Custom Severity Name|Label of the numeric Severity: Very High, High, Medium, Low, Very Low, Informational. Not the policy custom severity (the Findings API has no such field)|
 |Severity            |5 to 0, matching the above. IaC: mapped from critical/high/medium/low/negligible/unknown|
-|CVE ID              |SCA and IaC vulnerabilities                                      |
+|CVE ID              |SCA and IaC vulnerabilities. SCA can hold non-CVE IDs (e.g. `SRCCLR-SID-…`)|
 |Description         |HTML stripped                                                    |
 |Vulnerability Title |SCA: CVE or flaw name. IaC: finding type                         |
 |CWE ID              |CWE number. IaC: rule ID (e.g. CIS-DI-0001)                      |
 |Flaw Name           |CWE name or category. IaC: finding ID or title                   |
-|First Found Date    |ISO 8601. IaC: scan date                                         |
-|Filename/Class      |File (STATIC), URL (DYNAMIC), component (SCA), file and lines (IaC)|
+|First Found Date    |ISO 8601. SCA: may be the CVE publication date. IaC: blank (the API has none)|
+|Filename/Class      |File (STATIC), URL (DYNAMIC), component file name (SCA; blank if none), file and lines (IaC)|
 |Finding Status      |OPEN or CLOSED. IaC: always OPEN                                 |
 |Fixed Date / Days to Resolve|Last seen date of a closed, fixed finding (CLOSED with resolution UNRESOLVED or blank). The API has no fix date, so this is the last scan in which the flaw was still present. Blank for mitigated and false-positive closures|
 |Team Name           |All teams the application belongs to, joined with `; `           |
-|Scan Type           |STATIC, DAST, Dynamic Analysis, MANUAL, SCA, SCA Agent, IAC      |
+|Scan Type           |STATIC, DYNAMIC, MANUAL, SCA, SCA Agent, IAC. DYNAMIC covers Dynamic Analysis and legacy DAST (the Veracode Link tells them apart)|
 |CVSS                |Prefers v3                                                       |
 |Resolution Status / Resolution|Platform mitigation state (e.g. APPROVED, FALSE POSITIVE)|
 |Mitigation Comments |Annotation comments. IaC: suggested fix                          |
@@ -171,7 +171,7 @@ Text cells starting with `=`, `+`, `-`, `@`, tab or CR are prefixed with `'` (CS
 |Component ID        |SCA                                                              |
 |Location Detail     |e.g. `app.war \| src/UserDao.java:42 \| in findUser`, `https://host/search \| param=q`|
 |Business Unit       |Application business unit (blank when Not Specified)            |
-|Last Seen Date      |`last_seen_date` from the API for every finding. IaC: scan date  |
+|Last Seen Date      |`last_seen_date` from the API for every finding. IaC: scan date (epoch values written as ISO 8601)|
 
 **How the UID is built:** `<prefix>-` + first 16 hex chars of SHA-256 over:
 
@@ -183,24 +183,26 @@ Application GUID | POLICY or Sandbox GUID | Scan Type | Issue ID
 - **Context:** the same Issue ID appears in the policy scan and each sandbox. GUID is used, not name, so renaming a sandbox does not change it.
 - **Scan Type:** raw API value (STATIC, DYNAMIC, MANUAL, SCA), so display labels like "SCA Agent" never affect it.
 - **Issue ID:** Veracode keeps it across rescans, so the UID is stable between exports and safe to upsert on.
-- **SCA:** uses `component ID ~ CVE` (CWE ID when there is no CVE) instead of the Issue ID, which SCA findings often lack. The component path is not used because upload scans embed a per-upload file ID in it. The path is used only when there is no component ID. **SCA UIDs changed once in this version**: re-key stored SCA rows after the first export.
-- **IaC:** has no Issue ID, so it uses `file path(s) ~ start-end line ~ rule ID ~ finding ID ~ type`. Scan ID is excluded to keep it stable. Unmatched IaC assets use `iac-asset:<name>` as the app part.
+- **SCA:** uses `component ID ~ CVE` instead of the Issue ID, which SCA findings often lack. Without a CVE: the CWE plus a hash of the description. Agent findings add `~agent:` and their component paths (manifests), so an agent and an upload finding of the same library and CVE stay apart. Upload paths are not used because they embed a per-upload file ID; without a component ID the location is used.
+- **IaC:** has no Issue ID, so it uses `file path(s) ~ start-end line ~ rule ID ~ finding ID ~ type`, plus `library@version` and `resource` when the finding has them. Scan ID is excluded to keep it stable. Unmatched IaC assets use `iac-asset:<name>` as the app part.
 - **Prefix:** SAST, DAST, MPT, SCA or IAC.
+- **Changed in this version:** UIDs of SCA Agent rows, SCA rows without a CVE, and IaC rows with a library or resource. Re-key those after the first export.
 
-Rows sharing a UID are listed in the run summary. API duplicates that end up in the CSV make the run INCOMPLETE; `--dedup` removes them (a repeated API page already fails its context, so `--dedup` only cleans the output). With `--iac-all-scans`, one IaC finding repeated across scans also shares a UID.
+Rows sharing a UID are listed in the run summary. Two different records with one UID make the run INCOMPLETE (counted per app as `uid-collisions[...]`); API duplicates that end up in the CSV also do, and `--dedup` removes them (a repeated API page already fails its context). With `--iac-all-scans`, one IaC finding repeated across scans shares a UID by design.
 
 **Columns that are blank by design:** CVE ID (SCA/IaC only), Sandbox Name (sandbox rows only), Fixed Date and Days to Resolve (closed, fixed findings only), CVSS (mostly SCA), Resolution fields (not for IaC).
 
 ## How It Works
 
 1. **Setup:** validates credentials, creates pooled HTTP sessions, starts the rate limiter.
-2. **Lookups:** fetches all application profiles (paginated; a 404 on the list is fatal, never an empty export), SCA workspace/project mappings and Dynamic Analysis mappings (both used for deep links only, never for which findings are retrieved, and skipped when `--scan-type` excludes SCA / DYNAMIC; Dynamic Analysis pages use size 100, the service maximum; the per-workspace and per-analysis walks run on `--max-workers` threads under the shared rate limit and are merged in list order). Applies `--app-name` / `--app-guid`.
+2. **Lookups:** fetches all application profiles (paginated; a 404 on the list is fatal, never an empty export), SCA workspace/project mappings and Dynamic Analysis mappings (both used for deep links only, never for which findings are retrieved or for the Scan Type; a failed lookup is a WARNING and leaves the run COMPLETE; skipped when `--scan-type` excludes SCA / DYNAMIC; Dynamic Analysis pages use size 100, the service maximum; the per-workspace and per-analysis walks run on `--max-workers` threads under the shared rate limit and are merged in list order). Applies `--app-name` / `--app-guid`.
 3. **Findings per app (concurrent):**
    - Policy scan: one request per scan type (STATIC, DYNAMIC, MANUAL). Single values are the only documented form. DYNAMIC and MANUAL are requested only when the app's `scans` list from the Applications API has a scan of that type (no scan means the request can only be empty); each skipped request is a `SKIPPED` row in the reconciliation CSV. STATIC and SCA are always requested, and nothing is skipped when the `scans` list is missing or malformed. `--request-all-scan-types` turns the skipping off.
    - SCA: always a separate request (Veracode does not support combining it). Parameters the spec marks invalid for SCA (`include_annot`, `violates_policy`, `finding_category`, `mitigated_after`) are not sent; `--violates-policy` is applied to SCA rows client-side.
-   - With `--include-sandbox`: repeats both for every sandbox (paginated). Sandboxes always get every scan type: the Veracode docs describe sandboxes as Static Analysis / SCA ([Scan code in a sandbox](https://docs.veracode.com/r/c_about_sandbox)) but do not state that they cannot hold Dynamic or Manual results, and the sandbox list carries no per-type scan data.
+   - With `--include-sandbox`: repeats both for every sandbox (paginated). Sandboxes always get every scan type: the Veracode docs describe sandboxes as Static Analysis / SCA ([Scan code in a sandbox](https://docs.veracode.com/r/c_about_sandbox)) but do not state that they cannot hold Dynamic or Manual results, and the sandbox list carries no per-type scan data. A failed, short or 404 sandbox list, or a sandbox without a GUID, is a `Context=sandboxes` reconciliation row and the app counts as FAILED.
    - `--status` is filtered client-side because it is not a documented API parameter.
-   - Pagination continues while `_links.next`, `total_pages` or `total_elements` says more data exists, with a hard page cap that is reported if hit. A context fails (reconciliation `FAILED`) when a page repeats records already seen, when pages come back empty while the API still advertises more, or when a response is not a JSON object.
+   - Pagination continues while `_links.next`, `total_pages` or `total_elements` says more data exists (or a full page came with no paging info), with a hard page cap that is reported if hit. A context fails (reconciliation `FAILED`) when a page repeats records already seen (SCA records are matched on their UID identity, apps and sandboxes on GUID), when `total_elements` changes between pages, when pages come back empty while the API still advertises more, or when a response is not a JSON object.
+   - HTTP 404 on a findings request is `OK` only when the app's `scans` list shows no scan of that type (policy context); otherwise it is `NOT_FOUND` and the run is INCOMPLETE (a 404 can also mean no permission or a deleted context).
 4. **IaC:** gets the principal token, lists IaC scans, keeps the latest scan per asset, fetches findings per scan, matches assets to apps.
 5. **Output:** normalises each row on its own (a bad record becomes a row with `Export Notes`, the rest of the app is kept), strips HTML, computes derived fields, deep links and Finding UID, streams rows per app to a temp file, then publishes atomically and prints the completeness summary. Normalisation runs in the worker thread right after each scan-type request, so the raw API records of a context are freed before the next one is fetched; row order is unchanged.
 
@@ -214,16 +216,24 @@ Veracode's guidance is under 250 requests/min. Default `--rate-limit 3.5` is 210
 - Fewer calls: `--combine-scan-types`. Veracode documents only single scan types, so a partially honoured combined value could silently drop a scan type. Verify counts first
 - Proxy and CA settings (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, Windows proxy settings) are read once per host per session instead of on every request, with the same precedence as `requests` (an env CA bundle still overrides `--ca-cert`). `~/.netrc` is not used
 
-## API Limitations
+## Why counts differ from the UI
 
-These are Veracode behaviours and cause legitimate differences against the platform:
+Mostly Veracode behaviour, visible in the extract itself:
 
-- Only the **latest policy scan** is returned.
-- **Sandbox-only apps** return nothing without `--include-sandbox`.
-- **SCA Agent** findings appear only if the project is linked to an app profile. Often the largest gap.
-- **Mitigated findings** come back as OPEN with a resolution status, so counts can exceed the UI.
+|Cause                                  |Effect on the extract vs the UI                                   |
+|---------------------------------------|------------------------------------------------------------------|
+|Sandboxes                              |Excluded unless `--include-sandbox`; with it, one flaw is one row per context (policy + each sandbox). Sandbox-only apps have no policy rows|
+|Latest policy scan only                |Older builds and promoted-scan history are not exported           |
+|Closed and mitigated findings          |Exported (UI open counts exclude them). Use Finding Status and Resolution Status; whether an approved mitigation comes back OPEN or CLOSED is not documented|
+|Severity 0 (Informational)             |Exported; UI summary tables omit it                               |
+|SCA row granularity                    |One row per API record (component × vulnerability), not per library or per CVE|
+|SCA Agent projects                     |Only projects linked to an app profile appear                     |
+|IaC                                    |Not in the application profile UI; matched to apps by name, latest scan per asset|
+|Fixed Date                             |The last scan the flaw was seen in, not the fix date (the API has none)|
+|Team-scoped account                    |Only the account's teams' apps (see Prerequisites)                |
+|Policy DYNAMIC/MANUAL `SKIPPED`        |Not requested when the app's `scans` list has no such scan; `--request-all-scan-types` sends them|
 
-For a full tenant extract including closed and mitigated findings, consider the Reporting API (FINDINGS report). Max six months per call, must be enabled by Veracode support.
+For a full tenant extract including closed and mitigated history, consider the Reporting API (FINDINGS report). Max six months per call, must be enabled by Veracode support.
 
 ## Troubleshooting
 
@@ -231,18 +241,19 @@ For a full tenant extract including closed and mitigated findings, consider the 
 |----------------------------|-----------------------------------------------------------------|
 |401/403                     |Credentials file location and format, account role (see Prerequisites)|
 |IaC auth failed             |Account has Container Security access. Token comes from `/api/authn/v2/principal` and auto-refreshes|
-|0 applications              |User accounts only see their teams' apps (service accounts see all). Check the `API Base` line in the banner matches your region (set `VERACODE_API_BASE` if not). A 404 on the application list stops the run (exit 1). Test with `--max-apps 5`|
+|0 applications              |Accounts are team-scoped unless they have No Team Restrictions (see Prerequisites). Check the `API Base` line in the banner matches your region (set `VERACODE_API_BASE` if not). A 404 on the application list stops the run (exit 1). Test with `--max-apps 5`|
 |429s persist                |Lower `--rate-limit` and `--max-workers`, no parallel runs on the same account. A `Retry-After` above 300 s fails the request instead of waiting|
-|Run INCOMPLETE              |Filter reconciliation CSV: `FAILED` = request failed after all retries or the API returned inconsistent pages (repeated records, empty pages while more was advertised), `MISMATCH` = API total differs from retrieved (data changed mid-run or throttling). Re-run with lower rate|
+|Run INCOMPLETE              |Filter reconciliation CSV: `FAILED` = request failed after all retries or the API returned inconsistent pages (repeated records, `total_elements` changed mid-walk, empty pages while more was advertised), `MISMATCH` = API total differs from retrieved (data changed mid-run or throttling), `NOT_FOUND` = unexpected 404. `uid-collisions[...]` in FAILURES = two records share a Finding UID. Re-run with lower rate|
 |"could not be published"    |The output CSV was open (e.g. in Excel). Close it, then rename the printed temp file or re-run|
 |Cells start with `'`        |Formula neutralisation. Use `--raw-cells` for programmatic imports|
-|Fewer findings than platform|`--include-sandbox`, reconciliation failures, API Limitations above|
+|Fewer findings than platform|`--include-sandbox`, reconciliation failures, Why counts differ from the UI above|
 |Blank fields                |Many columns apply to specific scan types only (expected)        |
 |Mitigation Comments blank   |Remove `--no-annotations`. SCA rows never have them (annotations are not available for SCA in the Findings API)|
 |First header wrong in a script|Remove `--excel-bom`                                           |
-|404 on an app               |No scans yet, no permission, or app deleted                      |
-|No sandboxes                |Use `--include-sandbox`, check sandbox permissions. Some apps have none|
-|SCA Agent links generic     |Workspace mapping failed. Links only, findings are unaffected    |
+|Recon `NOT_FOUND`            |HTTP 404 where findings may exist: no permission, deleted app or sandbox, or a proxy rewriting paths. Not used when the app's `scans` list shows no scan of that type|
+|No sandboxes                |Use `--include-sandbox`, check sandbox permissions. Some apps have none. A `Context=sandboxes` recon row means the list itself failed|
+|SCA Agent links generic     |Workspace mapping failed (summary WARNINGS). Links only, findings are unaffected|
+|`FATAL: Veracode API credentials`|No or invalid credentials (see Prerequisites)                |
 
 ## API References
 
