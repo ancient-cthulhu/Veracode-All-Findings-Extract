@@ -779,6 +779,10 @@ def paginate(
     With *allow_repeats* a repeated record is returned instead of raising;
     the caller de-duplicates and reports it (sandbox list).
 
+    A page that is a JSON object with neither ``_embedded`` nor ``page`` is a
+    FetchError, not an empty collection: every paged resource in the specs
+    (PagedResourceOfFinding / OfApplication / OfSandbox) carries ``page``.
+
     Returns ``(records, total_elements_reported, pages_fetched)``.
     Raises FetchError if any page could not be retrieved or is inconsistent.
     """
@@ -817,6 +821,11 @@ def paginate(
             break
 
         data = _json_object(resp, f"{scope} page {page}")
+        if (not isinstance(data.get("_embedded"), dict)
+                and not isinstance(data.get("page"), dict)):
+            # e.g. {} or {"message": ...} from a gateway: an error, not "no data".
+            raise FetchError(f"{scope} page {page}: 200 response has neither "
+                             f"_embedded nor page (keys: {sorted(data)[:5]})")
 
         pages_fetched += 1
         if tracker:
