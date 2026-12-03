@@ -2054,7 +2054,8 @@ def _fetch_findings_context(
     Returns ``(findings, reconciliation_row)``. Unlike the original, a mid-walk
     failure is recorded and surfaced rather than silently truncating the walk
     and returning as if the app were fully processed. *listed_scan_types* is
-    the app's Applications API scans list (None = unknown), used to judge a 404.
+    the set of types with a published scan in the app's Applications API
+    scans list (None = unknown), used to judge a policy 404.
     """
     url = FINDINGS_URL_TEMPLATE.format(app_guid=app_guid)
 
@@ -2168,7 +2169,7 @@ def _fetch_findings_context(
 
     if pages == 0:
         # 404 = no scan in a sandbox (a never-scanned sandbox), or in the policy
-        # context when the scans list has no such scan; else access/routing.
+        # context when no published scan of the type is listed; else access/routing.
         types = set(_parse_requested_scan_types(scan_type)) or set(NON_SCA_SCAN_TYPES)
         confirmed = (sandbox_guid is None and listed_scan_types is not None
                      and listed_scan_types <= API_SCAN_TYPES
@@ -2178,8 +2179,8 @@ def _fetch_findings_context(
             recon["Detail"] = "HTTP 404: read as no scan in this sandbox"
         elif confirmed:
             recon["Status"] = "NO_SCAN"
-            recon["Detail"] = (f"HTTP 404: no {scan_type or 'ALL'} scan in the "
-                               "application's scans list")
+            recon["Detail"] = (f"HTTP 404: no published {scan_type or 'ALL'} scan in "
+                               "the application's scans list")
         else:
             recon["Status"] = "NOT_FOUND"
             recon["Detail"] = ("HTTP 404 on a context that may hold findings "
@@ -2261,7 +2262,7 @@ def _get_all_findings_for_app(
     ``scans`` list (None = unknown). In the policy context, DYNAMIC and
     MANUAL are only requested when listed there; skipped requests get a
     SKIPPED reconciliation row. Sandbox contexts always request every type.
-    *listed_scan_types* is the same list regardless of
+    *listed_scan_types* is the types with a published scan, regardless of
     --request-all-scan-types, used only to judge a 404.
 
     With *sink*, each context's findings are handed to ``sink(list)`` as
@@ -2394,6 +2395,25 @@ def _listed_scan_types(app: dict[str, Any]) -> Optional[frozenset[str]]:
     return frozenset(str(s.get("scan_type") or "").upper() for s in scans)
 
 
+def _published_scan_types(app: dict[str, Any]) -> Optional[frozenset[str]]:
+    """Scan types with a published scan in the ``scans`` list, or None if unknown.
+
+    ApplicationScan.status (Applications API enum): only PUBLISHED* and
+    PARTIAL_PUBLISH are published; CREATED, INCOMPLETE, IN_PROGRESS,
+    PRE_SCAN_FAILED... are not. A blank status counts as published (may
+    hold findings), so it never turns a 404 into NO_SCAN.
+    """
+    listed = _listed_scan_types(app)
+    if listed is None or not listed <= API_SCAN_TYPES:
+        return None
+    out = set()
+    for s in app["scans"]:
+        status = _s(s.get("status")).upper()
+        if not status or status.startswith("PUBLISHED") or status == "PARTIAL_PUBLISH":
+            out.add(_s(s.get("scan_type")).upper())
+    return frozenset(out)
+
+
 def _process_application(
     app: dict[str, Any],
     idx: int,
@@ -2427,6 +2447,8 @@ def _process_application(
         app_oid = app.get("oid") or app.get("alt_org_id")
         listed_scan_types = _listed_scan_types(app)
         app_scan_types = None if request_all_scan_types else listed_scan_types
+        # A policy 404 is NO_SCAN only when no published scan of the type is listed.
+        published_scan_types = _published_scan_types(app)
 
         # ---- Single-pass scan-URL parsing ----
         static_params_by_build: dict[int, str] = {}
@@ -2477,7 +2499,7 @@ def _process_application(
                 sleep_time, include_sandboxes, app_id, app_oid, rate_limiter,
                 tracker, page_size, include_annotations, combine_scan_types,
                 app_scan_types=app_scan_types,
-                listed_scan_types=listed_scan_types,
+                listed_scan_types=published_scan_types,
             )
             enrich(findings)
             result = findings
@@ -2495,7 +2517,7 @@ def _process_application(
                 sleep_time, include_sandboxes, app_id, app_oid, rate_limiter,
                 tracker, page_size, include_annotations, combine_scan_types,
                 app_scan_types=app_scan_types, sink=sink,
-                listed_scan_types=listed_scan_types,
+                listed_scan_types=published_scan_types,
             )
             result = batch
 
