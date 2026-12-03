@@ -1271,12 +1271,8 @@ def _finding_scan_type(finding: dict[str, Any]) -> Any:
     return finding.get("scan_type") or finding.get("_requested_scan_type")
 
 
-def _finding_identity(finding: dict[str, Any]) -> tuple[str, str]:
-    """``(Finding UID, Finding Key)`` of an API finding.
-
-    Shared by normalize_finding and the salvage path, so a record that
-    fails to normalise keeps the UID it gets when it normalises.
-    """
+def _finding_identity_parts(finding: dict[str, Any]) -> tuple[Any, Any, Any, Any]:
+    """``(app GUID, context, scan type, identity)`` the Finding UID is built from."""
     scan_type = _finding_scan_type(finding)
     details = finding.get("finding_details")
     details = details if isinstance(details, dict) else {}
@@ -1286,12 +1282,38 @@ def _finding_identity(finding: dict[str, Any]) -> tuple[str, str]:
         issue_id = finding.get("issue_id")
         identity = (issue_id if not _blank(issue_id)
                     else _content_identity(details, scan_type, finding.get("description")))
-    return build_finding_identity(
-        finding.get("_app_guid"),
-        finding.get("_sandbox_guid") or CONTEXT_POLICY,
-        scan_type,
-        identity,
-    )
+    return (finding.get("_app_guid"), finding.get("_sandbox_guid") or CONTEXT_POLICY,
+            scan_type, identity)
+
+
+def _finding_identity(finding: dict[str, Any]) -> tuple[str, str]:
+    """``(Finding UID, Finding Key)`` of an API finding.
+
+    Shared by normalize_finding and the salvage path, so a record that
+    fails to normalise keeps the UID it gets when it normalises.
+    """
+    return build_finding_identity(*_finding_identity_parts(finding))
+
+
+def _split_agent_collisions(rows: list[dict[str, Any]]) -> None:
+    """Add manifest paths to the UIDs of agent rows that would otherwise collide.
+
+    The spec example returns one agent record listing every manifest, so the
+    UID leaves paths out (adding a manifest keeps it). If the API returns one
+    record per manifest instead, those records share a UID: only then are
+    their paths added, so UIDs stay unique and the run is not INCOMPLETE.
+    """
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        if row.get("_uid_parts"):
+            groups.setdefault(row.get("Finding UID"), []).append(row)
+    for same in groups.values():
+        if len({tuple(r["_agent_paths"]) for r in same}) < 2:
+            continue  # one record, or identical records (duplicates)
+        for row in same:
+            app_key, context, scan_type, identity = row["_uid_parts"]
+            row["Finding UID"], row["Finding Key"] = build_finding_identity(
+                app_key, context, scan_type, f"{identity}:{';'.join(row['_agent_paths'])}")
 
 
 # ---------------------------------------------------------------------------
@@ -1568,11 +1590,16 @@ def normalize_finding(finding: dict[str, Any]) -> dict[str, Any]:
     app_id = finding.get("_app_id")
     app_oid = finding.get("_app_oid")
 
-    finding_uid, finding_key = _finding_identity(finding)
+    uid_parts = _finding_identity_parts(finding)
+    finding_uid, finding_key = build_finding_identity(*uid_parts)
     location = extract_location(details, original_scan_type)
+    # Agent rows: write_batch adds the manifest paths only if two records collide.
+    agent_id = ({"_uid_parts": uid_parts, "_agent_paths": sorted(_sca_paths(details))}
+                if scan_type == "SCA Agent" else {})
 
     return {
         **location,
+        **agent_id,
         "Finding UID": finding_uid,
         "Finding Key": finding_key,
         "Application Name": finding.get("_app_name"),
@@ -3479,6 +3506,7 @@ class StreamingExporter:
 
             batch_uids: set[str] = set()
             distinct = 0
+            _split_agent_collisions(rows)
             for row in rows:
                 uid = row.get("Finding UID")
                 if not uid:
