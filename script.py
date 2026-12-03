@@ -311,6 +311,10 @@ class FetchError(Exception):
     """Raised when a request could not be completed after all retries."""
 
 
+class NotFoundError(FetchError):
+    """HTTP 404 where the resource is expected to exist."""
+
+
 class FailureTracker:
     """Thread-safe register of irrecoverable failures and count mismatches.
 
@@ -327,6 +331,12 @@ class FailureTracker:
         self.rate_limit_hits = 0
         self.pages_ok = 0
         self.pages_failed = 0
+        # Reconciliation rows for work outside any app (e.g. the IaC scan list).
+        self.extra_recon: list[dict[str, Any]] = []
+
+    def record_recon(self, row: dict[str, Any]) -> None:
+        with self._lock:
+            self.extra_recon.append(row)
 
     def record_failure(self, scope: str, detail: str) -> None:
         with self._lock:
@@ -1589,37 +1599,71 @@ def get_applications(
     return apps
 
 
+def _sandbox_list_recon(app_name: str, app_guid: str, status: str, detail: str) -> dict[str, Any]:
+    """Reconciliation row for an app whose sandbox list is incomplete."""
+    return {
+        "Application Name": app_name,
+        "Application GUID": app_guid,
+        "Context": "sandboxes",
+        "Scan Type Requested": "ALL",
+        "Expected (API total_elements)": "",
+        "Retrieved": 0,
+        "Pages Fetched": 0,
+        "Status": status,
+        "Detail": detail[:300],
+    }
+
+
 def get_sandboxes(
     session: requests.Session,
     app_guid: str,
     app_name: str,
     rate_limiter: Optional[RateLimiter],
     tracker: FailureTracker,
-) -> list[dict[str, Any]]:
-    """Return development sandboxes for an application.
+) -> tuple[list[dict[str, Any]], Optional[dict[str, Any]]]:
+    """Return ``(sandboxes with a GUID, problem recon row or None)``.
 
-    Now paginated. The original made a single unparameterised GET, so any
-    application with more sandboxes than one default page lost the rest,
-    and with them every finding in those sandboxes.
+    Paginated. A failed, 404, short or malformed list is recorded as a
+    failure and returned as a ``Context=sandboxes`` reconciliation row, so
+    the app is counted FAILED rather than looking like it has no sandboxes.
     """
     url = SANDBOXES_URL_TEMPLATE.format(app_guid=app_guid)
+    scope = f"sandboxes[{app_name}]"
     try:
-        sandboxes, expected, _ = paginate(
+        sandboxes, expected, pages = paginate(
             session, url, "sandboxes",
-            scope=f"sandboxes[{app_name}]",
+            scope=scope,
             rate_limiter=rate_limiter,
             tracker=tracker,
             page_size=DEFAULT_PAGE_SIZE,
             timeout=60,
         )
     except FetchError as exc:
-        tracker.record_failure(f"sandboxes[{app_name}]", str(exc))
+        tracker.record_failure(scope, str(exc))
         print(f"    FAILED to fetch sandboxes for {app_name}: {exc}")
-        return []
+        return [], _sandbox_list_recon(app_name, app_guid, "FAILED", str(exc))
 
-    if expected is not None and expected != len(sandboxes):
-        tracker.record_mismatch(f"sandboxes[{app_name}]", expected, len(sandboxes))
-    return sandboxes
+    problems: list[tuple[str, str]] = []
+    if pages == 0:
+        # The app was just listed, so its sandbox list should exist.
+        problems.append(("NOT_FOUND", "HTTP 404 on the sandbox list; no sandbox "
+                                      "findings were requested for this app"))
+        tracker.record_failure(scope, problems[-1][1])
+    elif expected is not None and expected != len(sandboxes):
+        tracker.record_mismatch(scope, expected, len(sandboxes))
+        problems.append(("MISMATCH", f"sandbox list: API reported {expected}, "
+                                     f"retrieved {len(sandboxes)}"))
+    with_guid = [s for s in sandboxes if isinstance(s, dict) and not _blank(s.get("guid"))]
+    if len(with_guid) != len(sandboxes):
+        lost = len(sandboxes) - len(with_guid)
+        problems.append(("FAILED", f"{lost} sandbox record(s) without a guid; "
+                                   f"their findings were not requested"))
+        tracker.record_failure(scope, problems[-1][1])
+    if not problems:
+        return with_guid, None
+    print(f"    ! {scope}: " + "; ".join(d for _, d in problems))
+    return with_guid, _sandbox_list_recon(
+        app_name, app_guid, problems[0][0], "; ".join(d for _, d in problems))
 
 
 def _map_in_order(fn: Any, items: list[Any], max_workers: int) -> list[Any]:
@@ -1804,12 +1848,14 @@ def _fetch_findings_context(
     tracker: FailureTracker,
     page_size: int,
     include_annotations: bool,
+    listed_scan_types: Optional[frozenset[str]] = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Paginate all findings for one app / sandbox / scan-type combination.
 
     Returns ``(findings, reconciliation_row)``. Unlike the original, a mid-walk
     failure is recorded and surfaced rather than silently truncating the walk
-    and returning as if the app were fully processed.
+    and returning as if the app were fully processed. *listed_scan_types* is
+    the app's Applications API scans list (None = unknown), used to judge a 404.
     """
     url = FINDINGS_URL_TEMPLATE.format(app_guid=app_guid)
 
@@ -1890,6 +1936,22 @@ def _fetch_findings_context(
     recon["Retrieved"] = len(findings)
     recon["Pages Fetched"] = pages
 
+    if pages == 0:
+        # 404 = empty only if the scans list has no scan of this type; else access/routing.
+        types = set(_parse_requested_scan_types(scan_type)) or set(NON_SCA_SCAN_TYPES)
+        confirmed = (sandbox_guid is None and listed_scan_types is not None
+                     and listed_scan_types <= API_SCAN_TYPES
+                     and not types & listed_scan_types)
+        if confirmed:
+            recon["Detail"] = (f"HTTP 404: no {scan_type or 'ALL'} scan in the "
+                               "application's scans list")
+        else:
+            recon["Status"] = "NOT_FOUND"
+            recon["Detail"] = ("HTTP 404 on a context that may hold findings "
+                               "(permission, routing or deleted context?)")
+            tracker.record_failure(scope, recon["Detail"])
+            print(f"    ! NOT_FOUND {scope}: HTTP 404")
+
     if expected is not None and expected != len(findings):
         tracker.record_mismatch(scope, expected, len(findings))
         recon["Status"] = "MISMATCH"
@@ -1946,6 +2008,7 @@ def _get_all_findings_for_app(
     combine_scan_types: bool,
     app_scan_types: Optional[frozenset[str]] = None,
     sink: Optional[Callable[[list[dict[str, Any]]], None]] = None,
+    listed_scan_types: Optional[frozenset[str]] = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Fetch findings for the policy scan plus, optionally, every sandbox.
 
@@ -1956,6 +2019,8 @@ def _get_all_findings_for_app(
     ``scans`` list (None = unknown). In the policy context, DYNAMIC and
     MANUAL are only requested when listed there; skipped requests get a
     SKIPPED reconciliation row. Sandbox contexts always request every type.
+    *listed_scan_types* is the same list regardless of
+    --request-all-scan-types, used only to judge a 404.
 
     With *sink*, each context's findings are handed to ``sink(list)`` as
     soon as they are fetched and released before the next request (the
@@ -1995,13 +2060,14 @@ def _get_all_findings_for_app(
     contexts: list[tuple[Optional[str], Optional[str]]] = [(None, None)]
 
     if include_sandboxes:
-        sbs = get_sandboxes(session, app_guid, app_name, rate_limiter, tracker)
+        sbs, sb_problem = get_sandboxes(session, app_guid, app_name, rate_limiter, tracker)
+        if sb_problem:
+            recon_rows.append(sb_problem)
         if sbs:
             print(f"    Found {len(sbs)} sandbox(es)")
         for sb in sbs:
-            sg = sb.get("guid")
-            if sg:
-                contexts.append((sg, sb.get("name", sg)))
+            sg = _s(sb.get("guid"))
+            contexts.append((sg, sb.get("name") or sg))
 
     for ctx_guid, ctx_name in contexts:
         # (scan_type value, skip?) in request order.
@@ -2023,6 +2089,7 @@ def _get_all_findings_for_app(
                 session, app_guid, app_name, app_profile, st, filters,
                 sleep_time, ctx_guid, ctx_name, app_id, app_oid,
                 rate_limiter, tracker, page_size, include_annotations,
+                listed_scan_types=listed_scan_types,
             )
             recon_rows.append(recon)
             if sink is not None:
@@ -2114,7 +2181,8 @@ def _process_application(
     try:
         app_id = app.get("id")
         app_oid = app.get("oid") or app.get("alt_org_id")
-        app_scan_types = None if request_all_scan_types else _listed_scan_types(app)
+        listed_scan_types = _listed_scan_types(app)
+        app_scan_types = None if request_all_scan_types else listed_scan_types
 
         # ---- Single-pass scan-URL parsing ----
         static_params_by_build: dict[int, str] = {}
@@ -2165,6 +2233,7 @@ def _process_application(
                 sleep_time, include_sandboxes, app_id, app_oid, rate_limiter,
                 tracker, page_size, include_annotations, combine_scan_types,
                 app_scan_types=app_scan_types,
+                listed_scan_types=listed_scan_types,
             )
             enrich(findings)
             result = findings
@@ -2182,6 +2251,7 @@ def _process_application(
                 sleep_time, include_sandboxes, app_id, app_oid, rate_limiter,
                 tracker, page_size, include_annotations, combine_scan_types,
                 app_scan_types=app_scan_types, sink=sink,
+                listed_scan_types=listed_scan_types,
             )
             result = batch
 
@@ -2292,6 +2362,7 @@ def _paginate_iac(
     tracker: FailureTracker,
     extra_params: Optional[dict[str, Any]] = None,
     stats: Optional[dict[str, Any]] = None,
+    empty_on_404: bool = True,
 ) -> list[dict[str, Any]]:
     """Paginate an IaC/Container Security collection with retries.
 
@@ -2336,6 +2407,8 @@ def _paginate_iac(
                 raise FetchError(
                     f"{scope} page {page}: HTTP 404 mid-walk after "
                     f"{len(all_records)} records")
+            if not empty_on_404:
+                raise NotFoundError(f"{scope} page 0: HTTP 404")
             break
 
         data = _json_object(resp, f"{scope} page {page}")
@@ -2399,9 +2472,13 @@ def _fetch_iac_scans(
             scope="iac-scans",
             rate_limiter=rate_limiter,
             tracker=tracker,
+            # A 404 on the list itself is not "no scans" (as for the app list).
+            empty_on_404=False,
         )
     except FetchError as exc:
         tracker.record_failure("iac-scans", str(exc))
+        tracker.record_recon(_iac_list_recon(
+            "NOT_FOUND" if isinstance(exc, NotFoundError) else "FAILED", str(exc)))
         print(f"  FAILED to fetch IaC scans: {exc}")
         return []
 
@@ -2415,6 +2492,21 @@ def _fetch_iac_scans(
 
     print(f"  Found {len(all_records)} IaC scans\n")
     return all_records
+
+
+def _iac_list_recon(status: str, detail: str) -> dict[str, Any]:
+    """Reconciliation row for the IaC scan list (or its token) failing."""
+    return {
+        "Application Name": "",
+        "Application GUID": "",
+        "Context": "iac-scans",
+        "Scan Type Requested": "IAC",
+        "Expected (API total_elements)": "",
+        "Retrieved": 0,
+        "Pages Fetched": 0,
+        "Status": status,
+        "Detail": detail[:300],
+    }
 
 
 def _iac_recon_row(
@@ -2552,6 +2644,7 @@ def _fetch_iac_data_live(
         print("  Principal token obtained (auto-refreshes on 401)\n")
     except RuntimeError as exc:
         tracker.record_failure("iac-principal-token", str(exc))
+        tracker.record_recon(_iac_list_recon("FAILED", f"IaC token: {exc}"))
         print(f"  {exc}")
         return []
 
@@ -2863,6 +2956,7 @@ class StreamingExporter:
         self.duplicates_removed = 0
         self.by_scan_type: CollCounter = CollCounter()
         self.recon_written = 0
+        self.recon_status: CollCounter = CollCounter()
         self._duplicate_samples: list[tuple] = []
         # Finding UID collision tracking. API finding UIDs contain the app
         # GUID and each app is fetched once (the app list is checked by GUID),
@@ -3008,6 +3102,7 @@ class StreamingExporter:
             for row in rows:
                 self._recon_writer.writerow(
                     row if self.raw_cells else _csv_safe_row(row, RECON_FIELDNAMES))
+                self.recon_status[str(row.get("Status"))] += 1
             self.recon_written += len(rows)
 
     def _publish_one(self, tmp: str, final: str) -> None:
@@ -3528,6 +3623,9 @@ def main() -> int:
                 else:
                     print("  No IaC scan data found.\n")
 
+            # Rows for work outside any app (IaC scan list / token).
+            exporter.write_recon(tracker.extra_recon)
+
     except KeyboardInterrupt:
         print("\n\n  INTERRUPTED by user. The destination file was not modified.")
         return 130
@@ -3582,6 +3680,8 @@ def main() -> int:
     print(f"  Applications FAILED       : {apps_failed}")
     print(f"  Applications with findings: {apps_with_findings}")
     print(f"  Work contexts registered  : {exporter.recon_written}")
+    print("  Reconciliation statuses   : " + (", ".join(
+        f"{k} {v}" for k, v in sorted(exporter.recon_status.items())) or "none"))
     print(f"  API pages retrieved       : {tracker.pages_ok}")
     print(f"  API pages failed          : {tracker.pages_failed}")
     print(f"  Findings retrieved        : {findings_retrieved}")
