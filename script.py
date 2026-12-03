@@ -12,14 +12,18 @@ import argparse
 import base64
 import csv
 import datetime as dt
+import email.utils
 import functools
 import hashlib
 import html
+import io
 import json
+import math
 import os
 import random
 import re
 import itertools
+import ssl
 import sys
 import tempfile
 import threading
@@ -30,6 +34,7 @@ from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 
 import requests
+from veracode_api_signing.exceptions import VeracodeAPISigningException
 from veracode_api_signing.plugin_requests import RequestsAuthPluginVeracodeHMAC
 
 
@@ -69,7 +74,8 @@ NON_SCA_SCAN_TYPES = ("STATIC", "DYNAMIC", "MANUAL")
 # (Applications API, scan_type enum STATIC/DYNAMIC/MANUAL/SCA) contains them.
 POLICY_SKIPPABLE_SCAN_TYPES = frozenset({"DYNAMIC", "MANUAL"})
 # Reconciliation statuses that do not make an application incomplete.
-RECON_OK_STATUSES = frozenset({"OK", "SKIPPED"})
+# NO_SCAN: an HTTP 404 read as "nothing scanned here" (counted in the summary).
+RECON_OK_STATUSES = frozenset({"OK", "SKIPPED", "NO_SCAN"})
 MAX_ERROR_BODY_LOG = 500
 
 # Findings API query parameters the spec marks "Not valid for the SCA scan
@@ -110,6 +116,33 @@ PERMANENT_REQUEST_ERRORS: tuple[type[BaseException], ...] = (
     requests.exceptions.InvalidHeader,
 )
 
+
+def _transient_tls(exc: BaseException) -> bool:
+    """True for a TLS EOF / reset (SSLEOFError) anywhere in the cause chain.
+
+    That is a dropped connection, retried like any connection error;
+    certificate and protocol errors stay permanent.
+    """
+    seen: set[int] = set()
+    todo: list[Any] = [exc]
+    while todo and len(seen) < 20:
+        cur = todo.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, ssl.SSLEOFError):
+            return True
+        if isinstance(cur, BaseException):
+            todo.extend(a for a in cur.args if isinstance(a, BaseException))
+            todo.extend((getattr(cur, "reason", None), cur.__cause__, cur.__context__))
+    text = str(exc)
+    return "UNEXPECTED_EOF_WHILE_READING" in text or "EOF occurred in violation" in text
+
+
+# Set on Ctrl-C: queued work is cancelled and running workers fail their next
+# request at once instead of finishing the whole application.
+_STOP = threading.Event()
+
 # Veracode documents a 250 request/minute guidance. Warn above this.
 SAFE_RPS = 4.0
 
@@ -125,7 +158,11 @@ IAC_FINDINGS_URL_TEMPLATE = f"{IAC_API_BASE}/scans/{{scan_id}}/findings"
 IAC_AUTH_TOKEN_PREFIX = "VERACODE-TOKEN vsid="
 IAC_MAX_RECORDS = 5000
 
-# Pre-compiled regexes for the hot-path in strip_html_tags
+# Pre-compiled regexes for the hot-path in strip_html_tags. Block-level tags
+# become a space so sentences, list items and lines do not run together.
+_RE_HTML_BLOCK_TAG = re.compile(
+    r"</?(?:p|br|li|ul|ol|div|tr|td|th|table|h[1-6]|hr|pre|blockquote|dd|dt|dl)\b[^>]*>",
+    re.IGNORECASE)
 _RE_HTML_TAG = re.compile(r"<[^>]+>")
 _RE_WHITESPACE = re.compile(r"\s+")
 
@@ -222,6 +259,8 @@ RECON_FIELDNAMES: list[str] = [
     "Pages Fetched",
     "Status",
     "Detail",
+    # Appended last; blank except for sandbox contexts.
+    "Sandbox GUID",
 ]
 
 VALID_SCAN_TYPES = frozenset({"STATIC", "DYNAMIC", "MANUAL", "SCA", "IAC"})
@@ -311,6 +350,10 @@ class FetchError(Exception):
     """Raised when a request could not be completed after all retries."""
 
 
+class NotFoundError(FetchError):
+    """HTTP 404 where the resource is expected to exist."""
+
+
 class FailureTracker:
     """Thread-safe register of irrecoverable failures and count mismatches.
 
@@ -327,6 +370,18 @@ class FailureTracker:
         self.rate_limit_hits = 0
         self.pages_ok = 0
         self.pages_failed = 0
+        # Reconciliation rows for work outside any app (e.g. the IaC scan list).
+        self.extra_recon: list[dict[str, Any]] = []
+        self.warnings: list[dict[str, str]] = []
+
+    def record_recon(self, row: dict[str, Any]) -> None:
+        with self._lock:
+            self.extra_recon.append(row)
+
+    def record_warning(self, scope: str, detail: str) -> None:
+        """Problems that only degrade deep links; the run stays COMPLETE."""
+        with self._lock:
+            self.warnings.append({"scope": scope, "detail": detail})
 
     def record_failure(self, scope: str, detail: str) -> None:
         with self._lock:
@@ -475,8 +530,10 @@ class RateLimiter:
 
     def __init__(self, requests_per_second: float = 3.5) -> None:
         self._rps = requests_per_second
-        self._tokens = float(requests_per_second)
-        self._max_tokens = float(requests_per_second)
+        # At least one token: below 1 req/s a bucket of rps tokens never
+        # holds a whole one, and acquire() would wait forever.
+        self._max_tokens = max(1.0, float(requests_per_second))
+        self._tokens = self._max_tokens
         self._last_update = time.monotonic()
         self._pause_until = 0.0
         self._lock = threading.Lock()
@@ -496,6 +553,8 @@ class RateLimiter:
     def acquire(self) -> None:
         """Block until a token is available, then consume it."""
         while True:
+            if _STOP.is_set():
+                return  # Ctrl-C: the caller fails the request at once
             with self._lock:
                 now = time.monotonic()
 
@@ -586,14 +645,18 @@ def request_with_retry(
     for attempt in range(1, max_attempts + 1):
         if rate_limiter:
             rate_limiter.acquire()
+        if _STOP.is_set():
+            raise FetchError(f"{scope}: interrupted (Ctrl-C)")
 
         retry_after: Optional[float] = None
         try:
             resp = session.get(url, **kwargs)
         except PERMANENT_REQUEST_ERRORS as exc:
-            raise FetchError(
-                f"{scope}: {type(exc).__name__} (not retried): {str(exc)[:200]}"
-            ) from exc
+            if not _transient_tls(exc):
+                raise FetchError(
+                    f"{scope}: {type(exc).__name__} (not retried): {str(exc)[:200]}"
+                ) from exc
+            last_detail = f"{type(exc).__name__}: {str(exc)[:200]}"
         except requests.RequestException as exc:
             last_detail = f"{type(exc).__name__}: {str(exc)[:200]}"
         else:
@@ -622,14 +685,16 @@ def request_with_retry(
                 )
             last_detail = f"HTTP {resp.status_code}"
             retry_after = _retry_after_seconds(resp)
-            if resp.status_code == 429 and rate_limiter:
-                # Stall every worker, not just this one (pause() is capped).
-                rate_limiter.pause(retry_after if retry_after is not None else 30.0)
+            # Checked before pause(): a wait we will not do must not stall
+            # every other worker for MAX_RETRY_AFTER either.
             if retry_after is not None and retry_after > MAX_RETRY_AFTER:
                 raise FetchError(
                     f"{scope}: HTTP {resp.status_code} with Retry-After "
                     f"{retry_after:.0f}s, above the {MAX_RETRY_AFTER:.0f}s cap; "
                     f"not waiting")
+            if resp.status_code == 429 and rate_limiter:
+                # Stall every worker, not just this one (pause() is capped).
+                rate_limiter.pause(retry_after if retry_after is not None else 30.0)
 
         if tracker:
             tracker.record_retry(was_rate_limit=last_detail == "HTTP 429")
@@ -676,14 +741,26 @@ def _has_next(data: dict) -> bool:
 def _record_identity(record: Any) -> Any:
     """Identity used to spot a record served twice during one walk.
 
-    Findings carry ``issue_id`` (unique per scan type within one context);
-    anything else (applications, sandboxes, SCA findings without an
-    issue_id) is identified by a stable hash of the whole record.
+    Findings with ``issue_id`` use it; applications and sandboxes their GUID.
+    SCA findings (no issue_id in the spec) use the whole record, tagged
+    ``sca``: two distinct records sharing a Finding UID are then exported and
+    reported as a UID collision, wherever the page boundary falls. Anything
+    else is a hash of the whole record.
     """
-    if isinstance(record, dict) and not _blank(record.get("issue_id")):
-        return ("issue", _s(record.get("scan_type")), _s(record.get("issue_id")))
+    if isinstance(record, dict):
+        if not _blank(record.get("issue_id")):
+            return ("issue", _s(record.get("scan_type")), _s(record.get("issue_id")))
+        if _s(record.get("scan_type")).upper() == "SCA":
+            return ("sca", _record_hash(record)[1])
+        if "scan_type" not in record and not _blank(record.get("guid")):
+            return ("guid", _s(record.get("guid")))
+    return _record_hash(record)
+
+
+def _record_hash(record: Any) -> tuple[str, str]:
     blob = json.dumps(record, sort_keys=True, default=str, ensure_ascii=False)
-    return ("hash", hashlib.sha256(blob.encode("utf-8")).hexdigest())
+    # surrogatepass: a lone surrogate from the API must not break hashing.
+    return ("hash", hashlib.sha256(blob.encode("utf-8", "surrogatepass")).hexdigest())
 
 
 def _json_object(resp: requests.Response, where: str) -> dict:
@@ -717,6 +794,7 @@ def paginate(
     max_pages: int = MAX_PAGES_SAFETY_CAP,
     on_page: Optional[Any] = None,
     empty_on_404: bool = True,
+    allow_repeats: bool = False,
 ) -> tuple[list[dict], Optional[int], int]:
     """Walk every page of a Veracode HAL collection.
 
@@ -742,6 +820,13 @@ def paginate(
     A 404 on page 0 means "no data" unless *empty_on_404* is False, in which
     case it is a FetchError (used for the application list, where a 404 means
     a wrong base URL or path rather than an empty tenant).
+
+    With *allow_repeats* a repeated record is returned instead of raising;
+    the caller de-duplicates and reports it (sandbox list).
+
+    A page that is a JSON object with neither ``_embedded`` nor ``page`` is a
+    FetchError, not an empty collection: every paged resource in the specs
+    (PagedResourceOfFinding / OfApplication / OfSandbox) carries ``page``.
 
     Returns ``(records, total_elements_reported, pages_fetched)``.
     Raises FetchError if any page could not be retrieved or is inconsistent.
@@ -781,6 +866,11 @@ def paginate(
             break
 
         data = _json_object(resp, f"{scope} page {page}")
+        if (not isinstance(data.get("_embedded"), dict)
+                and not isinstance(data.get("page"), dict)):
+            # e.g. {} or {"message": ...} from a gateway: an error, not "no data".
+            raise FetchError(f"{scope} page {page}: 200 response has neither "
+                             f"_embedded nor page (keys: {sorted(data)[:5]})")
 
         pages_fetched += 1
         if tracker:
@@ -788,20 +878,36 @@ def paginate(
         batch = _get_embedded(data, embedded_key)
         tp, te = _page_meta(data)
         if te is not None:
+            if total_elements is not None and te != total_elements:
+                # No sort/snapshot parameter exists, so a changed total means
+                # records may have shifted across pages and been skipped.
+                raise FetchError(
+                    f"{scope} page {page}: total_elements changed from "
+                    f"{total_elements} to {te} during the walk (data changed "
+                    f"mid-run; re-run)")
             total_elements = te
         if tp is not None:
             total_pages = tp
 
-        if batch:
+        if batch and allow_repeats:
+            records.extend(batch)
+            empty_streak = 0
+            if on_page:
+                on_page(page, batch, len(records), total_elements)
+        elif batch:
             ids = [_record_identity(r) for r in batch]
             repeats = sum(1 for i in ids if i in seen_ids)
             if repeats == len(ids):
                 raise FetchError(
                     f"{scope} page {page}: repeated page (all {len(ids)} records "
                     f"were already returned by an earlier page)")
-            if repeats or len(set(ids)) != len(ids):
+            # Identical SCA records on one page are reported later as
+            # duplicates (--dedup drops them); paging drift only shows across pages.
+            in_page = sum(n - 1 for i, n in CollCounter(ids).items()
+                          if n > 1 and i[0] != "sca")
+            if repeats or in_page:
                 raise FetchError(
-                    f"{scope} page {page}: {repeats or len(ids) - len(set(ids))} "
+                    f"{scope} page {page}: {repeats or in_page} "
                     f"duplicate record(s) across pages; total_elements="
                     f"{total_elements}, unique so far {len(seen_ids)}")
             seen_ids.update(ids)
@@ -820,8 +926,11 @@ def paginate(
         count_says_more = (
             total_elements is not None and len(records) < total_elements
         )
+        # No paging info at all: a full page may have a successor.
+        full_unpaged = (not data.get("page") and page_size > 0
+                        and len(batch) >= page_size)
 
-        if not (next_link or meta_says_more or count_says_more):
+        if not (next_link or meta_says_more or count_says_more or full_unpaged):
             break
 
         # An API that advertises more but keeps returning nothing would spin
@@ -878,6 +987,7 @@ def strip_html_tags(text: Optional[str]) -> Optional[str]:
         except Exception:
             pass
 
+    text = _RE_HTML_BLOCK_TAG.sub(" ", text)
     text = _RE_HTML_TAG.sub("", text)
     text = html.unescape(text)
     text = _RE_WHITESPACE.sub(" ", text).strip()
@@ -916,7 +1026,14 @@ def _extract_cwe_name(details: dict[str, Any]) -> Optional[str]:
     cwe = details.get("cwe")
     if isinstance(cwe, dict):
         return cwe.get("name")
-    return details.get("finding_category") or details.get("flaw_name")
+    # finding_category may be an object ({"id", "name"}): never a dict repr.
+    for key in ("finding_category", "flaw_name"):
+        val = details.get(key)
+        if isinstance(val, dict):
+            val = val.get("name")
+        if val:
+            return str(val)
+    return None
 
 
 def _extract_cve_id(details: dict[str, Any]) -> Optional[str]:
@@ -944,7 +1061,8 @@ _FILENAME_KEYS: dict[str, tuple[str, ...]] = {
     "STATIC": ("file_name", "file_path"),
     "DYNAMIC": ("path", "URL"),
     "MANUAL": ("location", "module"),
-    "SCA": ("component_filename", "version"),
+    # The version is not a file name; it is in Location Detail.
+    "SCA": ("component_filename",),
 }
 
 
@@ -957,22 +1075,29 @@ def _extract_filename(details: dict[str, Any], scan_type: str) -> Optional[str]:
 
 
 def _extract_mitigation_comments(finding: dict[str, Any]) -> Optional[str]:
-    """Build a pipe-delimited string from annotation comments.
+    """Annotations as ``created [action] user: comment``, oldest first, ' | '-joined.
 
     Requires include_annot=TRUE on the findings request, which this version
-    sends by default. Without it the annotations node is absent and this
-    always returned None.
+    sends by default. An action without a comment (e.g. APPROVED) is kept;
+    parts the record does not have are left out.
     """
     annotations = finding.get("annotations") or []
-    parts: list[str] = []
-    for ann in annotations if isinstance(annotations, list) else []:
+    items: list[tuple[Any, int, str]] = []
+    for idx, ann in enumerate(annotations if isinstance(annotations, list) else []):
         if not isinstance(ann, dict):
             continue
-        comment = ann.get("comment")
-        if comment:
-            action = ann.get("action", "")
-            parts.append(f"[{action}] {comment}" if action else comment)
-    return " | ".join(parts) if parts else None
+        created, action = _s(ann.get("created")), _s(ann.get("action"))
+        user, comment = _s(ann.get("user_name")), _s(ann.get("comment"))
+        head = " ".join(x for x in (created, f"[{action}]" if action else "",
+                                    f"{user}:" if user else "") if x)
+        text = f"{head} {comment}".strip() if comment else head.rstrip(":")
+        if text:
+            when = _parse_when(created) if created else None
+            # Stable order: dated annotations by date, then API order.
+            items.append(((when is None, when or dt.datetime.min.replace(
+                tzinfo=dt.timezone.utc)), idx, text))
+    items.sort(key=lambda t: (t[0], t[1]))
+    return " | ".join(t[2] for t in items) or None
 
 
 # ---------------------------------------------------------------------------
@@ -1007,30 +1132,32 @@ def build_finding_identity(
              _s(scan_type).upper() or "UNKNOWN", _s(identity)]
     key = "|".join(parts)
     digest = hashlib.sha256(
-        json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode(
+            "utf-8", "surrogatepass")
     ).hexdigest()[:UID_HEX_LEN]
     prefix = UID_PREFIX.get(parts[2], "UNK")
     return f"{prefix}-{digest}", key
 
 
-def _sca_component_path(details: dict[str, Any]) -> Optional[str]:
-    """Flatten SCA component_path, which may be a list of dicts or strings."""
+def _sca_paths(details: dict[str, Any]) -> list[str]:
+    """SCA component_path as a list; the API sends dicts or strings."""
     raw = details.get("component_path")
     if not raw:
-        return None
+        return []
     if isinstance(raw, str):
-        return raw
+        return [raw]
+    paths: list[str] = []
     if isinstance(raw, list):
-        paths = []
         for item in raw:
-            if isinstance(item, dict):
-                p = item.get("path")
-                if p:
-                    paths.append(str(p))
-            elif item:
-                paths.append(str(item))
-        return ", ".join(paths) or None
-    return None
+            p = item.get("path") if isinstance(item, dict) else item
+            if p:
+                paths.append(str(p))
+    return paths
+
+
+def _sca_component_path(details: dict[str, Any]) -> Optional[str]:
+    """Flatten SCA component_path, which may be a list of dicts or strings."""
+    return ", ".join(_sca_paths(details)) or None
 
 
 def extract_location(details: dict[str, Any], scan_type: Optional[str]) -> dict[str, Any]:
@@ -1114,11 +1241,14 @@ def extract_location(details: dict[str, Any], scan_type: Optional[str]) -> dict[
     return out
 
 
-def _content_identity(details: dict[str, Any], scan_type: Optional[str]) -> str:
+def _content_identity(details: dict[str, Any], scan_type: Optional[str],
+                      description: Any = None) -> str:
     """Fallback identity when a finding arrives without an issue_id.
 
     Not expected for Findings API data, but a blank issue_id would otherwise
-    collapse every such finding in an app onto one UID.
+    collapse every such finding in an app onto one UID. The call site
+    (attack_vector, relative_location) and the description are added when
+    present: two flaws of one CWE on one line differ only there.
     """
     loc = extract_location(details, scan_type)
     bits = [
@@ -1127,20 +1257,106 @@ def _content_identity(details: dict[str, Any], scan_type: Optional[str]) -> str:
         _s(loc.get("Component ID")),
         _s(loc.get("Location Detail")),
     ]
+    for tag, key in (("av", "attack_vector"), ("rl", "relative_location")):
+        if not _blank(details.get(key)):
+            bits.append(f"{tag}:{_s(details.get(key))}")
+    desc = _desc_hash(description)
+    if desc:
+        bits.append("desc:" + desc)
     return "content:" + "~".join(bits)
+
+
+def _finding_scan_type(finding: dict[str, Any]) -> Any:
+    """The record's scan_type, else the single type the request asked for."""
+    return finding.get("scan_type") or finding.get("_requested_scan_type")
+
+
+def _finding_identity_parts(finding: dict[str, Any]) -> tuple[Any, Any, Any, Any]:
+    """``(app GUID, context, scan type, identity)`` the Finding UID is built from."""
+    scan_type = _finding_scan_type(finding)
+    details = finding.get("finding_details")
+    details = details if isinstance(details, dict) else {}
+    identity = (_sca_identity(details, finding.get("description"))
+                if scan_type == "SCA" else None)
+    if identity is None:
+        issue_id = finding.get("issue_id")
+        identity = (issue_id if not _blank(issue_id)
+                    else _content_identity(details, scan_type, finding.get("description")))
+    return (finding.get("_app_guid"), finding.get("_sandbox_guid") or CONTEXT_POLICY,
+            scan_type, identity)
+
+
+def _finding_identity(finding: dict[str, Any]) -> tuple[str, str]:
+    """``(Finding UID, Finding Key)`` of an API finding.
+
+    Shared by normalize_finding and the salvage path, so a record that
+    fails to normalise keeps the UID it gets when it normalises.
+    """
+    return build_finding_identity(*_finding_identity_parts(finding))
+
+
+def _split_agent_collisions(rows: list[dict[str, Any]]) -> None:
+    """Add manifest paths to the UIDs of agent rows that would otherwise collide.
+
+    The spec example returns one agent record listing every manifest, so the
+    UID leaves paths out (adding a manifest keeps it). If the API returns one
+    record per manifest instead, those records share a UID: only then are
+    their paths added, so UIDs stay unique and the run is not INCOMPLETE.
+    """
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        if row.get("_uid_parts"):
+            groups.setdefault(row.get("Finding UID"), []).append(row)
+    for same in groups.values():
+        if len({tuple(r["_agent_paths"]) for r in same}) < 2:
+            continue  # one record, or identical records (duplicates)
+        for row in same:
+            app_key, context, scan_type, identity = row["_uid_parts"]
+            row["Finding UID"], row["Finding Key"] = build_finding_identity(
+                app_key, context, scan_type, f"{identity}:{';'.join(row['_agent_paths'])}")
 
 
 # ---------------------------------------------------------------------------
 # Date Helpers
 # ---------------------------------------------------------------------------
 
+_RE_ISO = re.compile(
+    r"(\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?)"
+    r"(?:\.(\d+))?"
+    r"([Zz]|[+-]\d{2}(?::?\d{2})?)?")
+
+
+def _fromiso(text: str) -> dt.datetime:
+    """datetime.fromisoformat that reads the same input on Python 3.9-3.13.
+
+    Before 3.11 fromisoformat takes only 3 or 6 fraction digits and +HH:MM,
+    so the spec's own example (2019-04-12T23:20:50.52Z) failed there. The
+    fraction is padded / cut to 6 digits and Z, +HHMM, +HH become +HH:MM.
+    """
+    m = _RE_ISO.fullmatch(text.strip())
+    if not m:
+        raise ValueError(f"not an ISO 8601 date: {text[:40]!r}")
+    base, frac, tz = m.groups()
+    if frac:
+        base += "." + (frac + "000000")[:6]
+    if tz:
+        if tz in ("Z", "z"):
+            tz = "+00:00"
+        elif len(tz) == 3:
+            tz += ":00"
+        elif ":" not in tz:
+            tz = f"{tz[:3]}:{tz[3:]}"
+        base += tz
+    return dt.datetime.fromisoformat(base)
+
+
 def _days_between(start_iso: Optional[str], end_iso: Optional[str]) -> Optional[int]:
     """Return the number of days between two ISO-8601 date strings, or None."""
     if not start_iso or not end_iso:
         return None
     try:
-        s = dt.datetime.fromisoformat(start_iso.replace("Z", "+00:00"))
-        e = dt.datetime.fromisoformat(end_iso.replace("Z", "+00:00"))
+        s = _fromiso(start_iso)
+        e = _fromiso(end_iso)
         # Mixed offset-aware / naive values cannot be subtracted; treat a
         # missing offset as UTC instead of silently returning None.
         if s.tzinfo is None:
@@ -1235,12 +1451,14 @@ def _link_dynamic(
     base: str, app_guid: str, sandbox_guid: Optional[str], finding_obj: Optional[dict],
 ) -> str:
     if finding_obj:
-        da_id = finding_obj.get("_dynamic_analysis_id")
-        if da_id:
-            return f"{WEB_UI_BASE}/was/#/analysis/{da_id}/scans"
+        # A scan URL matched on the finding's build is more specific than
+        # "the app has a linked Dynamic Analysis".
         dast_url = finding_obj.get("_dast_scan_url")
         if dast_url:
             return f"{base}#{dast_url}"
+        da_id = finding_obj.get("_dynamic_analysis_id")
+        if da_id:
+            return f"{WEB_UI_BASE}/was/#/analysis/{da_id}/scans"
     return f"{base}#AnalyzeAppDynamicList:{_link_suffix(app_guid, sandbox_guid)}"
 
 
@@ -1248,20 +1466,19 @@ def _link_sca(
     base: str, app_guid: str, app_id: Optional[str], app_oid: Optional[str],
     sandbox_guid: Optional[str], finding_obj: Optional[dict], details: Optional[dict],
 ) -> str:
-    if details:
+    if isinstance(details, dict) and _sca_is_agent(details):
         metadata = _sca_metadata(details)
-        if str(metadata.get("sca_scan_mode", "")).upper() == "AGENT":
-            ws = (
-                details.get("workspace_guid") or details.get("workspace_id")
-                or metadata.get("workspace_guid") or metadata.get("workspace_id")
-            )
-            pid = details.get("project_id") or metadata.get("project_id")
-            if finding_obj:
-                ws = ws or finding_obj.get("_sca_workspace_guid") or finding_obj.get("workspace_guid")
-                pid = pid or finding_obj.get("_sca_project_id") or finding_obj.get("project_id")
-            if ws and pid:
-                return f"{SCA_UI_BASE}/workspaces/{ws}/projects/{pid}/issues"
-            return f"{SCA_UI_BASE}/workspaces"
+        ws = (
+            details.get("workspace_guid") or details.get("workspace_id")
+            or metadata.get("workspace_guid") or metadata.get("workspace_id")
+        )
+        pid = details.get("project_id") or metadata.get("project_id")
+        if finding_obj:
+            ws = ws or finding_obj.get("_sca_workspace_guid") or finding_obj.get("workspace_guid")
+            pid = pid or finding_obj.get("_sca_project_id") or finding_obj.get("project_id")
+        if ws and pid:
+            return f"{SCA_UI_BASE}/workspaces/{ws}/projects/{pid}/issues"
+        return f"{SCA_UI_BASE}/workspaces"
 
     # Policy-scan params only; a sandbox finding gets the app-level page.
     scan_params = None if sandbox_guid else (finding_obj or {}).get("_latest_scan_params")
@@ -1280,46 +1497,70 @@ def _sca_metadata(details: Any) -> dict[str, Any]:
     """finding_details.metadata as a dict.
 
     The Findings spec declares ``metadata`` a string while its example shows
-    an object; anything that is not an object is treated as absent.
+    an object; a JSON-object string is decoded, anything else is absent.
     """
     meta = details.get("metadata") if isinstance(details, dict) else None
+    if isinstance(meta, str) and meta.strip().startswith("{"):
+        try:
+            meta = json.loads(meta)
+        except ValueError:
+            meta = None
     return meta if isinstance(meta, dict) else {}
 
 
-def _sca_identity(details: dict[str, Any]) -> Optional[str]:
-    """Stable identity for an SCA finding, or None without a component_id.
+def _sca_is_agent(details: Any) -> bool:
+    return _s(_sca_metadata(details).get("sca_scan_mode")).upper() == "AGENT"
 
-    component_id names the library version and the CVE (or, without one, the
-    CWE) names the vulnerability, so together they survive rescans.
-    component_path is not used: upload-scan paths embed a per-upload file
-    id (``file330108_1682024184933_html/...``) that changes on every scan.
+
+def _desc_hash(description: Any) -> str:
+    """Hash of the description as the CSV shows it (HTML stripped, spaces collapsed)."""
+    text = _s(strip_html_tags(description) if isinstance(description, str) else description)
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:12] if text else ""
+
+
+def _sca_identity(details: dict[str, Any], description: Any = None) -> Optional[str]:
+    """Stable identity for an SCA finding, or None without a component.
+
+    component_id names the library version and the CVE (or SRCCLR id) names
+    the vulnerability. Paths are never used: upload paths embed a per-upload
+    file id (``file330108_1682024184933_html/...``) that changes every scan,
+    and an agent record lists every manifest, so adding one would re-key it.
     """
     comp = _s(details.get("component_id"))
+    agent = _sca_is_agent(details)
+    if not comp and agent:
+        # Agent record without component_id: library file name + version (spec fields).
+        lib, ver = _s(details.get("component_filename")), _s(details.get("version"))
+        comp = f"lib:{lib}@{ver}" if lib else ""
     if not comp:
         return None
     vuln = _s(_extract_cve_id(details))
     if not vuln:
         cwe = _s(_extract_cwe_id(details))
         vuln = f"cwe:{cwe}" if cwe else ""
-    return f"sca:{comp}~{vuln}"
+        # No vulnerability id: the description tells two vulnerabilities apart.
+        desc = _desc_hash(description)
+        if desc:
+            vuln += "~desc:" + desc
+    key = f"sca:{comp}~{vuln}"
+    if agent:
+        # Agent and upload findings of one library and CVE stay apart.
+        key += "~agent"
+    return key
 
 
 def normalize_finding(finding: dict[str, Any]) -> dict[str, Any]:
     """Normalise a raw API finding record into the common CSV schema."""
     app_profile = finding.get("_app_profile") or {}
-    scan_type = finding.get("scan_type")
+    scan_type = _finding_scan_type(finding)
     original_scan_type = scan_type
     details = finding.get("finding_details") or {}
 
-    # Refine scan-type label for display
+    # Display label. DYNAMIC stays DYNAMIC: the Dynamic Analysis / legacy
+    # lookups only shape the deep link, so a failed lookup cannot relabel.
     if scan_type == "SCA":
-        if _sca_metadata(details).get("sca_scan_mode") == "AGENT":
+        if _sca_is_agent(details):
             scan_type = "SCA Agent"
-    elif scan_type == "DYNAMIC":
-        if finding.get("_dynamic_analysis_id"):
-            scan_type = "Dynamic Analysis"
-        elif finding.get("_dast_scan_url"):
-            scan_type = "DAST"
 
     status_obj = finding.get("finding_status") or {}
     first_found = status_obj.get("first_found_date")
@@ -1349,21 +1590,16 @@ def normalize_finding(finding: dict[str, Any]) -> dict[str, Any]:
     app_id = finding.get("_app_id")
     app_oid = finding.get("_app_oid")
 
-    issue_id = finding.get("issue_id")
-    identity = _sca_identity(details) if original_scan_type == "SCA" else None
-    if identity is None:
-        identity = (issue_id if not _blank(issue_id)
-                    else _content_identity(details, original_scan_type))
-    finding_uid, finding_key = build_finding_identity(
-        app_guid,
-        finding.get("_sandbox_guid") or CONTEXT_POLICY,
-        original_scan_type,
-        identity,
-    )
+    uid_parts = _finding_identity_parts(finding)
+    finding_uid, finding_key = build_finding_identity(*uid_parts)
     location = extract_location(details, original_scan_type)
+    # Agent rows: write_batch adds the manifest paths only if two records collide.
+    agent_id = ({"_uid_parts": uid_parts, "_agent_paths": sorted(_sca_paths(details))}
+                if scan_type == "SCA Agent" else {})
 
     return {
         **location,
+        **agent_id,
         "Finding UID": finding_uid,
         "Finding Key": finding_key,
         "Application Name": finding.get("_app_name"),
@@ -1406,15 +1642,13 @@ def normalize_iac_finding(
     app_name: str,
     app_guid: str,
     app_profile: Optional[dict[str, Any]],
-    app_key: Optional[str] = None,
 ) -> dict[str, Any]:
     """Normalise a detailed IaC finding into the common CSV schema.
 
-    *app_key* is the application component of the Finding UID. For an IaC
-    asset matched to an application profile it is the application GUID. For
-    an unmatched asset the caller passes ``iac-asset:<name>`` because the
-    placeholder Application ID is the scan_id, which changes every scan and
-    would make the UID unstable.
+    The Finding UID is keyed on the asset (``iac-asset:<asset name>``, exact
+    case, plus asset type and scan type), never on the matched application:
+    two assets that match one app must not share UIDs, and creating or
+    renaming an app profile must not re-key the asset's findings.
     """
     sev_str = str(finding.get("severity", "unknown")).lower()
     sev_level, sev_label = IAC_SEVERITY_MAP.get(sev_str, (0, "Informational"))
@@ -1446,18 +1680,28 @@ def normalize_iac_finding(
 
     # IaC has no platform issue_id. The exported "Issue ID" is the rule or
     # CVE id, which repeats across files and scans. Identity is therefore
-    # built from what makes the finding distinct: every file path, the line
-    # span, rule id, finding id and type. scan_id is deliberately excluded
-    # so the same finding keeps the same UID from one scan to the next.
+    # built from what makes the finding distinct: the asset (name, type and
+    # scan type), every file path, the line span, rule id, finding id and
+    # type. scan_id is deliberately excluded so the same finding keeps the
+    # same UID from one scan to the next.
     all_paths = (
         ";".join(str(p) for p in raw_path) if isinstance(raw_path, list) else _s(raw_path)
     )
-    iac_identity = "~".join([
+    asset = _s(iac_record.get("asset_name")) or f"id:{_s(iac_record.get('asset_id'))}"
+    iac_parts = [
+        _s(iac_record.get("asset_type")).lower(), _s(iac_record.get("scan_type")).lower(),
         all_paths, f"{_s(start_line)}-{_s(end_line)}",
         _s(rule_id), _s(finding_id), _s(finding_type).lower(),
-    ])
+    ]
+    # Appended only when present, so other IaC UIDs are unchanged.
+    library = _s(finding.get("library_name"))
+    if library:
+        iac_parts.append(f"pkg:{library}@{_s(finding.get('library_version'))}")
+    resource = _s(finding.get("resource"))
+    if resource:
+        iac_parts.append(f"res:{resource}")
     finding_uid, finding_key = build_finding_identity(
-        app_key or app_guid, CONTEXT_IAC, "IAC", iac_identity,
+        f"iac-asset:{asset}", CONTEXT_IAC, "IAC", "~".join(iac_parts),
     )
 
     return {
@@ -1478,7 +1722,8 @@ def normalize_iac_finding(
         "Vulnerability Title": finding_type.title() if finding_type else None,
         "CWE ID": rule_id or None,
         "Flaw Name": finding_id or title,
-        "First Found Date": iac_record.get("scanned_at"),
+        # The IaC API has no first-found date; the scan date is not one.
+        "First Found Date": None,
         "Filename/Class": location or None,
         "Finding Status": "OPEN",
         "Fixed Date": None,
@@ -1500,7 +1745,7 @@ def normalize_iac_finding(
         "IAC End Line": end_line or None,
         "Issue ID": finding_id or None,
         "Violates Policy": None,
-        "Last Seen Date": iac_record.get("scanned_at"),
+        "Last Seen Date": _iac_date(iac_record.get("scanned_at")),
     }
 
 
@@ -1552,37 +1797,85 @@ def get_applications(
     return apps
 
 
+def _sandbox_list_recon(app_name: str, app_guid: str, status: str, detail: str) -> dict[str, Any]:
+    """Reconciliation row for an app whose sandbox list is incomplete."""
+    return {
+        "Application Name": app_name,
+        "Application GUID": app_guid,
+        "Context": "sandboxes",
+        "Scan Type Requested": "ALL",
+        "Expected (API total_elements)": "",
+        "Retrieved": 0,
+        "Pages Fetched": 0,
+        "Status": status,
+        "Detail": detail[:300],
+    }
+
+
 def get_sandboxes(
     session: requests.Session,
     app_guid: str,
     app_name: str,
     rate_limiter: Optional[RateLimiter],
     tracker: FailureTracker,
-) -> list[dict[str, Any]]:
-    """Return development sandboxes for an application.
+) -> tuple[list[dict[str, Any]], Optional[dict[str, Any]]]:
+    """Return ``(sandboxes with a GUID, problem recon row or None)``.
 
-    Now paginated. The original made a single unparameterised GET, so any
-    application with more sandboxes than one default page lost the rest,
-    and with them every finding in those sandboxes.
+    Paginated. A failed, short or malformed list is recorded as a failure
+    and returned as a ``Context=sandboxes`` reconciliation row, so the app is
+    counted FAILED rather than looking like it has no sandboxes. A 404 is a
+    NO_SCAN row (no sandboxes), not a failure.
     """
     url = SANDBOXES_URL_TEMPLATE.format(app_guid=app_guid)
+    scope = f"sandboxes[{app_name}]"
     try:
-        sandboxes, expected, _ = paginate(
+        sandboxes, expected, pages = paginate(
             session, url, "sandboxes",
-            scope=f"sandboxes[{app_name}]",
+            scope=scope,
             rate_limiter=rate_limiter,
             tracker=tracker,
             page_size=DEFAULT_PAGE_SIZE,
             timeout=60,
+            allow_repeats=True,
         )
     except FetchError as exc:
-        tracker.record_failure(f"sandboxes[{app_name}]", str(exc))
+        tracker.record_failure(scope, str(exc))
         print(f"    FAILED to fetch sandboxes for {app_name}: {exc}")
-        return []
+        return [], _sandbox_list_recon(app_name, app_guid, "FAILED", str(exc))
 
+    problems: list[tuple[str, str]] = []
+    if pages == 0:
+        # 404 on page 0: read as "no sandboxes", like a never-scanned sandbox.
+        # The spec only says "Sandbox page not found"; origin/main read it as empty.
+        detail = "HTTP 404 on the sandbox list: read as no sandboxes"
+        print(f"    {scope}: {detail}")
+        return [], _sandbox_list_recon(app_name, app_guid, "NO_SCAN", detail)
     if expected is not None and expected != len(sandboxes):
-        tracker.record_mismatch(f"sandboxes[{app_name}]", expected, len(sandboxes))
-    return sandboxes
+        tracker.record_mismatch(scope, expected, len(sandboxes))
+        problems.append(("MISMATCH", f"sandbox list: API reported {expected}, "
+                                     f"retrieved {len(sandboxes)}"))
+    with_guid = [s for s in sandboxes if isinstance(s, dict) and not _blank(s.get("guid"))]
+    if len(with_guid) != len(sandboxes):
+        lost = len(sandboxes) - len(with_guid)
+        problems.append(("FAILED", f"{lost} sandbox record(s) without a guid; "
+                                   f"their findings were not requested"))
+        tracker.record_failure(scope, problems[-1][1])
+    # One context per sandbox GUID (GUIDs compare case-insensitively): a GUID
+    # listed twice must not be fetched and exported twice.
+    unique: dict[str, dict[str, Any]] = {}
+    for s in with_guid:
+        unique.setdefault(_s(s.get("guid")).lower(), s)
+    if len(unique) != len(with_guid):
+        problems.append(("FAILED", f"{len(with_guid) - len(unique)} repeated sandbox "
+                                   f"GUID(s) in the list (list changed mid-walk?); "
+                                   f"each sandbox was fetched once"))
+        tracker.record_failure(scope, problems[-1][1])
+    with_guid = list(unique.values())
+    if not problems:
+        return with_guid, None
+    print(f"    ! {scope}: " + "; ".join(d for _, d in problems))
+    return with_guid, _sandbox_list_recon(
+        app_name, app_guid, problems[0][0], "; ".join(d for _, d in problems))
 
 
 def _map_in_order(fn: Any, items: list[Any], max_workers: int) -> list[Any]:
@@ -1625,8 +1918,8 @@ def get_sca_workspaces(
             sleep_time=sleep_time,
         )
     except FetchError as exc:
-        tracker.record_failure("sca-workspaces", str(exc))
-        print(f"    FAILED to fetch SCA workspaces: {exc}")
+        tracker.record_warning("sca-workspaces", str(exc))
+        print(f"    WARNING: could not fetch SCA workspaces (agent links only): {exc}")
         return ws_map
 
     print(f"  Fetched {len(all_ws)} SCA workspaces")
@@ -1647,7 +1940,10 @@ def get_sca_workspaces(
         except FetchError as exc:
             return exc
 
-    with_id = [w for w in all_ws if w.get("id")]
+    with_id = [w for w in all_ws if isinstance(w, dict) and w.get("id")]
+    if len(with_id) != len(all_ws):
+        tracker.record_warning("sca-workspaces",
+                               f"{len(all_ws) - len(with_id)} workspace record(s) without an id")
     results = _map_in_order(fetch_projects, [w.get("id") for w in with_id], max_workers)
 
     total_proj = 0
@@ -1656,14 +1952,20 @@ def get_sca_workspaces(
         ws_id = workspace.get("id")
         ws_site = workspace.get("site_id")
         if isinstance(projects, FetchError):
-            tracker.record_failure(f"sca-projects[{ws_id}]", str(projects))
-            print(f"    FAILED to fetch SCA projects for workspace {ws_id}: {projects}")
+            tracker.record_warning(f"sca-projects[{ws_id}]", str(projects))
+            print(f"    WARNING: could not fetch SCA projects for workspace {ws_id} "
+                  f"(agent links only): {projects}")
             continue
 
+        bad = 0
         for proj in projects:
+            if not isinstance(proj, dict):
+                bad += 1
+                continue
             ps = proj.get("site_id")
-            pn = proj.get("name", "")
-            lg = (proj.get("linked_application") or {}).get("guid")
+            pn = _s(proj.get("name"))
+            linked = proj.get("linked_application")
+            lg = linked.get("guid") if isinstance(linked, dict) else None
             if ps and ws_site:
                 mapping = {"workspace_guid": ws_site, "project_id": ps, "project_name": pn}
                 key = pn.lower()
@@ -1673,6 +1975,9 @@ def get_sca_workspaces(
                 if lg:
                     ws_map[f"guid:{lg}"] = mapping
                 total_proj += 1
+        if bad:
+            tracker.record_warning(f"sca-projects[{ws_id}]",
+                                   f"{bad} malformed project record(s) skipped")
 
     print(f"  Fetched {total_proj} total SCA projects across all workspaces")
     if name_collisions:
@@ -1707,8 +2012,8 @@ def get_dynamic_analyses(
             sleep_time=sleep_time,
         )
     except FetchError as exc:
-        tracker.record_failure("dynamic-analyses", str(exc))
-        print(f"    FAILED to fetch Dynamic Analyses: {exc}")
+        tracker.record_warning("dynamic-analyses", str(exc))
+        print(f"    WARNING: could not fetch Dynamic Analyses (links only): {exc}")
         return da_map
 
     def fetch_scans(a_id: str) -> Any:
@@ -1727,23 +2032,33 @@ def get_dynamic_analyses(
         except FetchError as exc:
             return exc
 
-    with_id = [a for a in analyses if a.get("analysis_id")]
+    with_id = [a for a in analyses if isinstance(a, dict) and a.get("analysis_id")]
+    if len(with_id) != len(analyses):
+        tracker.record_warning("dynamic-analyses",
+                               f"{len(analyses) - len(with_id)} analysis record(s) without an id")
     results = _map_in_order(fetch_scans, [a.get("analysis_id") for a in with_id],
                             max_workers)
 
     for analysis, scans in zip(with_id, results):
         a_id = analysis.get("analysis_id")
         if isinstance(scans, FetchError):
-            tracker.record_failure(f"dynamic-analysis-scans[{a_id}]", str(scans))
+            tracker.record_warning(f"dynamic-analysis-scans[{a_id}]", str(scans))
             continue
 
+        bad = 0
         for scan in scans:
+            if not isinstance(scan, dict):
+                bad += 1
+                continue
             guid = scan.get("linked_platform_app_uuid")
             if guid:
                 da_map.setdefault(guid, []).append({
                     "analysis_id": a_id,
                     "analysis_name": analysis.get("name"),
                 })
+        if bad:
+            tracker.record_warning(f"dynamic-analysis-scans[{a_id}]",
+                                   f"{bad} malformed scan record(s) skipped")
     return da_map
 
 
@@ -1767,12 +2082,15 @@ def _fetch_findings_context(
     tracker: FailureTracker,
     page_size: int,
     include_annotations: bool,
+    listed_scan_types: Optional[frozenset[str]] = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Paginate all findings for one app / sandbox / scan-type combination.
 
     Returns ``(findings, reconciliation_row)``. Unlike the original, a mid-walk
     failure is recorded and surfaced rather than silently truncating the walk
-    and returning as if the app were fully processed.
+    and returning as if the app were fully processed. *listed_scan_types* is
+    the set of types with a published scan in the app's Applications API
+    scans list (None = unknown), used to judge a policy 404.
     """
     url = FINDINGS_URL_TEMPLATE.format(app_guid=app_guid)
 
@@ -1819,6 +2137,7 @@ def _fetch_findings_context(
         "Pages Fetched": 0,
         "Status": "OK",
         "Detail": "",
+        "Sandbox GUID": sandbox_guid or "",
     }
 
     try:
@@ -1840,6 +2159,36 @@ def _fetch_findings_context(
         print(f"    FAILED {scope}: {exc}")
         return [], recon
 
+    # Records of a type or context that was not requested (a server or proxy
+    # ignoring scan_type / context) would be written under the wrong label
+    # and duplicate the rows of the request they belong to.
+    wanted = set(_parse_requested_scan_types(scan_type))
+    want_ctx = "SANDBOX" if sandbox_guid else "APPLICATION"
+    rejected: CollCounter = CollCounter()
+    accepted: list[dict[str, Any]] = []
+    for finding in findings:
+        if isinstance(finding, dict):
+            got = _s(finding.get("scan_type")).upper()
+            ctype = _s(finding.get("context_type")).upper()
+            cguid = _s(finding.get("context_guid")).lower()
+            if got and wanted and got not in wanted:
+                rejected[f"scan_type {got}"] += 1
+                continue
+            if ctype and ctype != want_ctx:
+                rejected[f"context_type {ctype}"] += 1
+                continue
+            # Only sandbox GUIDs are compared: the spec does not say what a
+            # policy record's context_guid holds.
+            if sandbox_guid and cguid and cguid != _s(sandbox_guid).lower():
+                rejected["context_guid of another sandbox"] += 1
+                continue
+            if not got and len(wanted) == 1:
+                # No scan_type on the record: use the (single) requested type.
+                finding["_requested_scan_type"] = next(iter(wanted))
+        accepted.append(finding)
+    retrieved = len(findings)
+    findings = accepted
+
     for finding in findings:
         finding["_app_name"] = app_name
         finding["_app_guid"] = app_guid
@@ -1850,23 +2199,51 @@ def _fetch_findings_context(
         finding["_app_oid"] = app_oid
 
     recon["Expected (API total_elements)"] = "" if expected is None else expected
-    recon["Retrieved"] = len(findings)
+    recon["Retrieved"] = retrieved
     recon["Pages Fetched"] = pages
 
-    if expected is not None and expected != len(findings):
-        tracker.record_mismatch(scope, expected, len(findings))
+    if pages == 0:
+        # 404 = no scan in a sandbox (a never-scanned sandbox), or in the policy
+        # context when no published scan of the type is listed; else access/routing.
+        types = set(_parse_requested_scan_types(scan_type)) or set(NON_SCA_SCAN_TYPES)
+        confirmed = (sandbox_guid is None and listed_scan_types is not None
+                     and listed_scan_types <= API_SCAN_TYPES
+                     and not types & listed_scan_types)
+        if sandbox_guid:
+            recon["Status"] = "NO_SCAN"
+            recon["Detail"] = "HTTP 404: read as no scan in this sandbox"
+        elif confirmed:
+            recon["Status"] = "NO_SCAN"
+            recon["Detail"] = (f"HTTP 404: no published {scan_type or 'ALL'} scan in "
+                               "the application's scans list")
+        else:
+            recon["Status"] = "NOT_FOUND"
+            recon["Detail"] = ("HTTP 404 on a context that may hold findings "
+                               "(permission, routing or deleted context?)")
+            tracker.record_failure(scope, recon["Detail"])
+            print(f"    ! NOT_FOUND {scope}: HTTP 404")
+
+    if expected is not None and expected != retrieved:
+        tracker.record_mismatch(scope, expected, retrieved)
         recon["Status"] = "MISMATCH"
-        recon["Detail"] = f"API reported {expected}, retrieved {len(findings)}"
-        print(f"    ! MISMATCH {scope}: expected {expected}, got {len(findings)}")
+        recon["Detail"] = f"API reported {expected}, retrieved {retrieved}"
+        print(f"    ! MISMATCH {scope}: expected {expected}, got {retrieved}")
+
+    if rejected:
+        detail = (f"{sum(rejected.values())} record(s) not exported, not what was "
+                  f"requested: " + ", ".join(f"{k} x{n}" for k, n in sorted(rejected.items())))
+        tracker.record_failure(scope, detail)
+        recon["Status"] = "FAILED"
+        recon["Detail"] = f"{recon['Detail']}; {detail}" if recon["Detail"] else detail
+        print(f"    ! FAILED {scope}: {detail}")
 
     if sca_policy_filter:
-        # Reconciliation compares the unfiltered walk with total_elements;
-        # the policy filter is applied afterwards, like --status.
-        kept = [f for f in findings if f.get("violates_policy") is True]
-        note = (f"--violates-policy applied client-side: kept {len(kept)} "
+        # Only the note here: the rows are dropped with the other client-side
+        # filters, so Retrieved and "Findings retrieved" stay pre-filter.
+        kept = sum(1 for f in findings if f.get("violates_policy") is True)
+        note = (f"--violates-policy applied client-side: kept {kept} "
                 f"of {len(findings)}")
         recon["Detail"] = f"{recon['Detail']}; {note}" if recon["Detail"] else note
-        findings = kept
 
     if findings:
         print(f"    [{context_label}|{scan_type or 'ALL'}] {len(findings)} findings "
@@ -1909,6 +2286,7 @@ def _get_all_findings_for_app(
     combine_scan_types: bool,
     app_scan_types: Optional[frozenset[str]] = None,
     sink: Optional[Callable[[list[dict[str, Any]]], None]] = None,
+    listed_scan_types: Optional[frozenset[str]] = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Fetch findings for the policy scan plus, optionally, every sandbox.
 
@@ -1919,6 +2297,8 @@ def _get_all_findings_for_app(
     ``scans`` list (None = unknown). In the policy context, DYNAMIC and
     MANUAL are only requested when listed there; skipped requests get a
     SKIPPED reconciliation row. Sandbox contexts always request every type.
+    *listed_scan_types* is the types with a published scan, regardless of
+    --request-all-scan-types, used only to judge a 404.
 
     With *sink*, each context's findings are handed to ``sink(list)`` as
     soon as they are fetched and released before the next request (the
@@ -1958,13 +2338,15 @@ def _get_all_findings_for_app(
     contexts: list[tuple[Optional[str], Optional[str]]] = [(None, None)]
 
     if include_sandboxes:
-        sbs = get_sandboxes(session, app_guid, app_name, rate_limiter, tracker)
+        sbs, sb_problem = get_sandboxes(session, app_guid, app_name, rate_limiter, tracker)
+        if sb_problem:
+            recon_rows.append(sb_problem)
         if sbs:
             print(f"    Found {len(sbs)} sandbox(es)")
         for sb in sbs:
-            sg = sb.get("guid")
-            if sg:
-                contexts.append((sg, sb.get("name", sg)))
+            sg = _s(sb.get("guid"))
+            # A blank Sandbox Name means policy, so an unnamed sandbox gets a label.
+            contexts.append((sg, _s(sb.get("name")) or f"<unnamed sandbox {sg}>"))
 
     for ctx_guid, ctx_name in contexts:
         # (scan_type value, skip?) in request order.
@@ -1986,6 +2368,7 @@ def _get_all_findings_for_app(
                 session, app_guid, app_name, app_profile, st, filters,
                 sleep_time, ctx_guid, ctx_name, app_id, app_oid,
                 rate_limiter, tracker, page_size, include_annotations,
+                listed_scan_types=listed_scan_types,
             )
             recon_rows.append(recon)
             if sink is not None:
@@ -2019,7 +2402,8 @@ def _enrich_finding(
     if ftype == "STATIC" and build_id and build_id in static_params_by_build:
         finding["_finding_scan_params"] = static_params_by_build[build_id]
 
-    elif ftype == "DYNAMIC":
+    elif ftype == "DYNAMIC" and not finding.get("_sandbox_guid"):
+        # Both lookups describe policy scans; sandbox rows keep the generic link.
         if build_id and build_id in dast_url_by_build:
             finding["_dast_scan_url"] = dast_url_by_build[build_id]
         da_list = da_map.get(app_guid) if app_guid else None
@@ -2027,7 +2411,7 @@ def _enrich_finding(
             finding["_dynamic_analysis_id"] = da_list[0].get("analysis_id")
 
     elif ftype == "SCA":
-        if _sca_metadata(finding.get("finding_details")).get("sca_scan_mode") == "AGENT":
+        if _sca_is_agent(finding.get("finding_details")):
             mapping = sca_map.get(f"guid:{app_guid}") or sca_map.get(app_name.lower())
             if mapping:
                 finding["_sca_workspace_guid"] = mapping["workspace_guid"]
@@ -2044,6 +2428,25 @@ def _listed_scan_types(app: dict[str, Any]) -> Optional[frozenset[str]]:
     if not isinstance(scans, list) or not all(isinstance(s, dict) for s in scans):
         return None
     return frozenset(str(s.get("scan_type") or "").upper() for s in scans)
+
+
+def _published_scan_types(app: dict[str, Any]) -> Optional[frozenset[str]]:
+    """Scan types with a published scan in the ``scans`` list, or None if unknown.
+
+    ApplicationScan.status (Applications API enum): only PUBLISHED* and
+    PARTIAL_PUBLISH are published; CREATED, INCOMPLETE, IN_PROGRESS,
+    PRE_SCAN_FAILED... are not. A blank status counts as published (may
+    hold findings), so it never turns a 404 into NO_SCAN.
+    """
+    listed = _listed_scan_types(app)
+    if listed is None or not listed <= API_SCAN_TYPES:
+        return None
+    out = set()
+    for s in app["scans"]:
+        status = _s(s.get("status")).upper()
+        if not status or status.startswith("PUBLISHED") or status == "PARTIAL_PUBLISH":
+            out.add(_s(s.get("scan_type")).upper())
+    return frozenset(out)
 
 
 def _process_application(
@@ -2072,12 +2475,15 @@ def _process_application(
     session = _thread_session(ca_cert=ca_cert)
     profile = app.get("profile") or {}
     app_guid = app.get("guid")
-    app_name = profile.get("name", "Unknown")
+    app_name = profile.get("name") or "Unknown"
 
     try:
         app_id = app.get("id")
         app_oid = app.get("oid") or app.get("alt_org_id")
-        app_scan_types = None if request_all_scan_types else _listed_scan_types(app)
+        listed_scan_types = _listed_scan_types(app)
+        app_scan_types = None if request_all_scan_types else listed_scan_types
+        # A policy 404 is NO_SCAN only when no published scan of the type is listed.
+        published_scan_types = _published_scan_types(app)
 
         # ---- Single-pass scan-URL parsing ----
         static_params_by_build: dict[int, str] = {}
@@ -2128,6 +2534,7 @@ def _process_application(
                 sleep_time, include_sandboxes, app_id, app_oid, rate_limiter,
                 tracker, page_size, include_annotations, combine_scan_types,
                 app_scan_types=app_scan_types,
+                listed_scan_types=published_scan_types,
             )
             enrich(findings)
             result = findings
@@ -2145,6 +2552,7 @@ def _process_application(
                 sleep_time, include_sandboxes, app_id, app_oid, rate_limiter,
                 tracker, page_size, include_annotations, combine_scan_types,
                 app_scan_types=app_scan_types, sink=sink,
+                listed_scan_types=published_scan_types,
             )
             result = batch
 
@@ -2255,6 +2663,7 @@ def _paginate_iac(
     tracker: FailureTracker,
     extra_params: Optional[dict[str, Any]] = None,
     stats: Optional[dict[str, Any]] = None,
+    empty_on_404: bool = True,
 ) -> list[dict[str, Any]]:
     """Paginate an IaC/Container Security collection with retries.
 
@@ -2272,7 +2681,7 @@ def _paginate_iac(
     all_records: list[dict] = []
     page = 0
     empty_streak = 0
-    prev_batch: Optional[list] = None
+    seen: set = set()
     expected: Optional[int] = None
     pages = 0
 
@@ -2299,6 +2708,8 @@ def _paginate_iac(
                 raise FetchError(
                     f"{scope} page {page}: HTTP 404 mid-walk after "
                     f"{len(all_records)} records")
+            if not empty_on_404:
+                raise NotFoundError(f"{scope} page 0: HTTP 404")
             break
 
         data = _json_object(resp, f"{scope} page {page}")
@@ -2307,10 +2718,15 @@ def _paginate_iac(
         records = data.get(records_key, []) or []
         if not isinstance(records, list):
             raise FetchError(f"{scope} page {page}: '{records_key}' is not a list")
-        if page > 0 and records and records == prev_batch:
-            raise FetchError(
-                f"{scope} page {page}: repeated page (identical to page {page - 1})")
-        prev_batch = records
+        # IaC results do not change after a scan, so a record served again on
+        # a later page (unstable sort=severity) is a paging overlap.
+        ids = [_record_hash(r) for r in records]
+        repeats = sum(1 for i in ids if i in seen)
+        if repeats:
+            what = ("repeated page" if repeats == len(ids)
+                    else f"{repeats} record(s) already returned by an earlier page")
+            raise FetchError(f"{scope} page {page}: {what}")
+        seen.update(ids)
         all_records.extend(records)
         empty_streak = 0 if records else empty_streak + 1
 
@@ -2318,6 +2734,10 @@ def _paginate_iac(
         pagination = pagination if isinstance(pagination, dict) else {}
         te = pagination.get("total_elements")
         if isinstance(te, (int, float)) and not isinstance(te, bool):
+            if expected is not None and int(te) != expected:
+                raise FetchError(
+                    f"{scope} page {page}: total_elements changed from {expected} "
+                    f"to {int(te)} during the walk (data changed mid-run; re-run)")
             expected = int(te)
         tp = pagination.get("total_pages")
         if isinstance(tp, (int, float)) and not isinstance(tp, bool):
@@ -2362,9 +2782,18 @@ def _fetch_iac_scans(
             scope="iac-scans",
             rate_limiter=rate_limiter,
             tracker=tracker,
+            # A 404 on the list is a NO_SCAN row, never silently empty.
+            empty_on_404=False,
         )
+    except NotFoundError as exc:
+        # Read as "no IaC scans" (IAC is a default type): visible, not a failure.
+        tracker.record_recon(_iac_list_recon(
+            "NO_SCAN", f"HTTP 404 on the IaC scan list: read as no IaC scans ({exc})"))
+        print(f"  No IaC scans: HTTP 404 on the IaC scan list ({exc})")
+        return []
     except FetchError as exc:
         tracker.record_failure("iac-scans", str(exc))
+        tracker.record_recon(_iac_list_recon("FAILED", str(exc)))
         print(f"  FAILED to fetch IaC scans: {exc}")
         return []
 
@@ -2378,6 +2807,21 @@ def _fetch_iac_scans(
 
     print(f"  Found {len(all_records)} IaC scans\n")
     return all_records
+
+
+def _iac_list_recon(status: str, detail: str) -> dict[str, Any]:
+    """Reconciliation row for the IaC scan list (or its token) failing."""
+    return {
+        "Application Name": "",
+        "Application GUID": "",
+        "Context": "iac-scans",
+        "Scan Type Requested": "IAC",
+        "Expected (API total_elements)": "",
+        "Retrieved": 0,
+        "Pages Fetched": 0,
+        "Status": status,
+        "Detail": detail[:300],
+    }
 
 
 def _iac_recon_row(
@@ -2398,40 +2842,91 @@ def _iac_recon_row(
     }
 
 
+_RE_EPOCH = re.compile(r"\d+(\.\d+)?")
+_RE_SLASH_DATE = re.compile(r"\d{4}/\d{2}/\d{2}([ T].*)?")
+
+
 def _parse_when(value: Any) -> Optional[dt.datetime]:
-    """Parse ISO 8601 or epoch (s / ms) into an aware UTC datetime."""
-    if value in (None, ""):
+    """Parse ISO 8601, YYYY/MM/DD, RFC 1123 or epoch (s / ms) into aware UTC.
+
+    Day-first or month-first forms (03-01-2025) are ambiguous: None.
+    """
+    if value in (None, "") or isinstance(value, bool):
         return None
     try:
-        if isinstance(value, (int, float)) or str(value).isdigit():
+        text = str(value).strip()
+        if isinstance(value, (int, float)) or _RE_EPOCH.fullmatch(text):
             n = float(value)
             return dt.datetime.fromtimestamp(n / 1000 if n > 1e11 else n, dt.timezone.utc)
-        s = str(value).strip().replace("Z", "+00:00")
-        s = re.sub(r"(\.\d{6})\d+", r"\1", s)  # trim nanoseconds
-        d = dt.datetime.fromisoformat(s)
+        if _RE_SLASH_DATE.fullmatch(text):
+            text = text.replace("/", "-", 2)
+        try:
+            d = _fromiso(text)
+        except ValueError:
+            d = email.utils.parsedate_to_datetime(text)
         return d if d.tzinfo else d.replace(tzinfo=dt.timezone.utc)
-    except (ValueError, OverflowError, OSError):
+    except (ValueError, TypeError, IndexError, OverflowError, OSError):
         return None
 
 
-def latest_iac_scans(scans: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _iac_date(value: Any) -> Any:
+    """IaC scanned_at for the CSV: epoch numbers become ISO 8601 UTC."""
+    if isinstance(value, (int, float)) or _RE_EPOCH.fullmatch(_s(value)):
+        d = _parse_when(value)
+        if d:
+            return d.isoformat().replace("+00:00", "Z")
+    return value
+
+
+def _id_order(value: Any) -> tuple:
+    """Sort key for ids: numbers in numeric order (9 before 10), then text."""
+    text = _s(value)
+    return (0, int(text), "") if text.isascii() and text.isdigit() else (1, 0, text)
+
+
+def latest_iac_scans(scans: list[dict[str, Any]],
+                     problems: Optional[list[str]] = None) -> list[dict[str, Any]]:
     """Keep only the newest scan per (asset, asset type, scan type).
 
     The scan list is the full scan history. Exporting every record repeated
     each finding once per historical scan, all as OPEN, including findings
-    a later scan had already fixed. The asset is identified by asset_id when
-    present (survives renames), else by its name, case-insensitively.
+    a later scan had already fixed. The asset is its asset_id (survives
+    renames); a record without one joins the asset_id seen with its name,
+    else its name, case-insensitively. Ties go to the highest scan_id. An
+    asset with an unreadable scanned_at keeps all its scans and is reported
+    in *problems*: guessing could keep an old scan.
     Mirrors ``latest_scan_ids`` in Veracode-IaC-Extract.
     """
-    floor = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
-    best: dict[tuple, tuple[dt.datetime, int]] = {}
+    ids_by_name: dict[str, set[str]] = {}
+    for s in scans:
+        if not _blank(s.get("asset_id")):
+            ids_by_name.setdefault(_s(s.get("asset_name")).lower(), set()).add(
+                _s(s.get("asset_id")))
+    groups: dict[tuple, list[int]] = {}
     for idx, s in enumerate(scans):
-        key = (_s(s.get("asset_id") or s.get("asset_name")).lower(),
-               _s(s.get("asset_type")).lower(), _s(s.get("scan_type")).lower())
-        when = _parse_when(s.get("scanned_at")) or floor
-        if key not in best or when > best[key][0]:
-            best[key] = (when, idx)
-    keep = {idx for _, idx in best.values()}
+        name = _s(s.get("asset_name")).lower()
+        named_ids = ids_by_name.get(name, set())
+        if not _blank(s.get("asset_id")):
+            asset = "id:" + _s(s.get("asset_id"))
+        elif len(named_ids) == 1:
+            asset = "id:" + next(iter(named_ids))
+        else:
+            asset = "name:" + name
+        key = (asset, _s(s.get("asset_type")).lower(), _s(s.get("scan_type")).lower())
+        groups.setdefault(key, []).append(idx)
+    keep: set[int] = set()
+    for idxs in groups.values():
+        whens = [_parse_when(scans[i].get("scanned_at")) for i in idxs]
+        if len(idxs) > 1 and None in whens:
+            keep.update(idxs)
+            if problems is not None:
+                bad = [_s(scans[i].get("scanned_at")) for i, w in zip(idxs, whens) if w is None]
+                problems.append(
+                    f"{_s(scans[idxs[0]].get('asset_name'))}: unreadable scanned_at "
+                    f"{bad[:3]}; kept all {len(idxs)} scans")
+            continue
+        keep.add(max(zip(whens, idxs),
+                     key=lambda p: (p[0], _id_order(scans[p[1]].get("scan_id"))))[1])
     return [s for i, s in enumerate(scans) if i in keep]
 
 
@@ -2515,6 +3010,7 @@ def _fetch_iac_data_live(
         print("  Principal token obtained (auto-refreshes on 401)\n")
     except RuntimeError as exc:
         tracker.record_failure("iac-principal-token", str(exc))
+        tracker.record_recon(_iac_list_recon("FAILED", f"IaC token: {exc}"))
         print(f"  {exc}")
         return []
 
@@ -2528,7 +3024,11 @@ def _fetch_iac_data_live(
         return []
 
     if not all_scans:
-        latest = latest_iac_scans(records)
+        problems: list[str] = []
+        latest = latest_iac_scans(records, problems)
+        for p in problems:
+            tracker.record_failure(f"iac-latest-scan[{p.split(':', 1)[0]}]", p)
+            print(f"  ! cannot tell the latest IaC scan: {p}")
         if len(latest) != len(records):
             print(f"  Keeping the latest scan per asset: {len(records)} -> {len(latest)} "
                   f"scans (pass --iac-all-scans to export the history)")
@@ -2547,24 +3047,29 @@ def _fetch_iac_data_live(
             ): rec
             for idx, rec in enumerate(records, 1)
         }
-        for future in as_completed(future_to_record):
-            rec = future_to_record[future]
-            try:
-                detailed_records.append(future.result())
-            except Exception as exc:
-                name = rec.get("asset_name", "Unknown")
-                tracker.record_failure(f"iac-scan[{name}]", f"{type(exc).__name__}: {exc}")
-                print(f"    ERROR processing {name}: {exc}")
-                detailed_records.append({
-                    **rec, "detailed_findings": [],
-                    "_recon": _iac_recon_row(name, rec.get("scan_id", ""), None, 0, 0,
-                                             "FAILED", f"{type(exc).__name__}: {exc}"),
-                })
+        try:
+            for future in as_completed(future_to_record):
+                rec = future_to_record[future]
+                try:
+                    detailed_records.append(future.result())
+                except Exception as exc:
+                    name = rec.get("asset_name", "Unknown")
+                    tracker.record_failure(f"iac-scan[{name}]", f"{type(exc).__name__}: {exc}")
+                    print(f"    ERROR processing {name}: {exc}")
+                    detailed_records.append({
+                        **rec, "detailed_findings": [],
+                        "_recon": _iac_recon_row(name, rec.get("scan_id", ""), None, 0, 0,
+                                                 "FAILED", f"{type(exc).__name__}: {exc}"),
+                    })
+        except KeyboardInterrupt:
+            _STOP.set()
+            executor.shutdown(wait=False, cancel_futures=True)
+            raise
 
     # as_completed yields in thread-completion order; sort so the IaC block
     # of the CSV is reproducible run to run.
     detailed_records.sort(key=lambda r: (_s(r.get("asset_name")).lower(),
-                                         _s(r.get("asset_name")), _s(r.get("scan_id"))))
+                                         _s(r.get("asset_name")), _id_order(r.get("scan_id"))))
 
     total_findings = sum(len(r.get("detailed_findings", [])) for r in detailed_records)
     print(f"\n  Fetched {len(detailed_records)} IaC scans with {total_findings} total findings")
@@ -2585,7 +3090,7 @@ def _finding_key(row: dict[str, Any]) -> tuple:
     return (
         row.get("_app_guid"),
         row.get("_sandbox_guid"),
-        row.get("scan_type"),
+        _finding_scan_type(row),
         row.get("issue_id"),
     )
 
@@ -2599,6 +3104,26 @@ def _row_passes_status(row: dict, status: Optional[str]) -> bool:
     if not status:
         return True
     return str(row.get("Finding Status", "")).upper() == status.upper()
+
+
+def _row_passes_filters(row: dict, status: Optional[str], filters: dict[str, Any]) -> bool:
+    """All client-side filters: --status, SCA --violates-policy, and the
+    finding filters for IaC rows (which never reach the Findings API)."""
+    if not _row_passes_status(row, status):
+        return False
+    scan_type = row.get("Scan Type")
+    if scan_type in ("SCA", "SCA Agent") and filters.get("violates_policy"):
+        return row.get("Violates Policy") is True
+    if scan_type == "IAC":
+        sev = row.get("Severity")
+        if filters.get("severity") is not None and sev != filters["severity"]:
+            return False
+        if filters.get("severity_gte") is not None and (sev or 0) < filters["severity_gte"]:
+            return False
+        # IaC findings carry no CWE and no policy result, so they cannot match.
+        if filters.get("cwe") or filters.get("violates_policy"):
+            return False
+    return True
 
 
 def safe_normalize(
@@ -2627,7 +3152,7 @@ def safe_normalize(
         detail = f"issue_id={finding.get('issue_id', '?')}: {type(exc).__name__}: {exc}"
         tracker.record_failure(scope, detail)
 
-        salvage = {k: None for k in CSV_FIELDNAMES}
+        salvage: dict[str, Any] = {k: None for k in CSV_FIELDNAMES}
         for key, src in (
             ("Application Name", "_app_name"), ("Application ID", "_app_guid"),
             ("Sandbox Name", "_sandbox_name"), ("Issue ID", "issue_id"),
@@ -2638,12 +3163,8 @@ def safe_normalize(
             except Exception:
                 pass
         try:
-            salvage["Finding UID"], salvage["Finding Key"] = build_finding_identity(
-                finding.get("_app_guid"),
-                finding.get("_sandbox_guid") or CONTEXT_POLICY,
-                finding.get("scan_type"),
-                finding.get("issue_id"),
-            )
+            salvage["Scan Type"] = _finding_scan_type(finding)
+            salvage["Finding UID"], salvage["Finding Key"] = _finding_identity(finding)
         except Exception:
             pass
         salvage["Export Notes"] = f"NORMALIZATION_FAILED: {type(exc).__name__}: {exc}"[:400]
@@ -2696,11 +3217,29 @@ def _sort_key(row: dict[str, Any]) -> tuple:
     """
     def s(v: Any) -> str:
         return "" if v is None else str(v)
+
+    # Numeric issue ids in numeric order (9 before 10), then text ids.
     # Finding UID is the final tie-breaker. IaC rows share Issue IDs (rule
     # or CVE id), so without it their relative order was not deterministic.
     return (s(row.get("Application Name")), s(row.get("Sandbox Name")),
-            s(row.get("Scan Type")), s(row.get("Issue ID")),
+            s(row.get("Scan Type")), _id_order(row.get("Issue ID")),
             s(row.get("Finding UID")))
+
+
+def _batch_recon(app_name: Optional[str], app_guid: Any, context: str, status: str,
+                 count: int, detail: str) -> dict[str, Any]:
+    """Reconciliation row for rows written twice or sharing a Finding UID."""
+    return {
+        "Application Name": app_name or "",
+        "Application GUID": app_guid or "",
+        "Context": context,
+        "Scan Type Requested": "ALL",
+        "Expected (API total_elements)": "",
+        "Retrieved": count,
+        "Pages Fetched": 0,
+        "Status": status,
+        "Detail": detail[:300],
+    }
 
 
 class PreparedBatch:
@@ -2717,12 +3256,16 @@ class PreparedBatch:
     """
 
     def __init__(self, tracker: FailureTracker, status_filter: Optional[str],
-                 dedup: bool, raw_json: bool) -> None:
+                 dedup: bool, raw_json: bool,
+                 filters: Optional[dict[str, Any]] = None) -> None:
         self._tracker = tracker
         self._status_filter = status_filter
+        self._filters = filters or {}
         self._dedup = dedup
         self._raw_json = raw_json
         self._seen: set = set()
+        # Finding UID -> content hash, for records without an issue_id (SCA).
+        self._seen_uid: dict[str, tuple] = {}
         self.rows: list[dict[str, Any]] = []
         self.raw_lines: list[str] = []
         self.retrieved = 0
@@ -2737,33 +3280,60 @@ class PreparedBatch:
         """Findings retrieved (before dedup and --status filtering)."""
         return self.retrieved
 
+    def _drop_duplicate(self, key: tuple) -> bool:
+        """Count one duplicate; True when --dedup drops it."""
+        self.duplicates += 1
+        if len(self.duplicate_samples) < 20:
+            self.duplicate_samples.append(key)
+        if self._dedup:
+            self.duplicates_removed += 1
+            return True
+        return False
+
     def add(self, raw_findings: list[dict[str, Any]]) -> None:
         for finding in raw_findings:
             self.retrieved += 1
             if self._raw_json:
                 self.raw_lines.append(json.dumps(finding, default=str) + "\n")
             is_dict = isinstance(finding, dict)
-            if self.app_name is None and is_dict and finding.get("_app_name"):
-                self.app_name = finding.get("_app_name")
+            if self.app_name is None and is_dict:
+                # API records carry _app_name; IaC rows arrive normalised.
+                self.app_name = finding.get("_app_name") or finding.get("Application Name")
             # Only findings with a real issue_id can be compared: SCA
             # findings may carry issue_id=null, and keying those on None
             # made every one of them a "duplicate" of the first.
-            if is_dict and not _blank(finding.get("issue_id")):
+            has_issue = is_dict and not _blank(finding.get("issue_id"))
+            is_dup = False
+            if has_issue:
                 key = _finding_key(finding)
                 if key in self._seen:
-                    self.duplicates += 1
-                    if len(self.duplicate_samples) < 20:
-                        self.duplicate_samples.append(key)
-                    if self._dedup:
-                        self.duplicates_removed += 1
+                    if self._drop_duplicate(key):
                         continue
-                    self.retained_dups += 1
+                    is_dup = True
                 self._seen.add(key)
 
             row = safe_normalize(finding, self._tracker)
-            if not _row_passes_status(row, self._status_filter):
+            uid = row.get("Finding UID")
+            if is_dict and not has_issue and uid:
+                # No issue_id: the same record twice has the same UID and the
+                # same API fields. Same UID, other content is a collision,
+                # never dropped (reported by write_batch).
+                digest = _record_hash({k: v for k, v in finding.items()
+                                       if not str(k).startswith("_")})
+                if self._seen_uid.get(uid) == digest:
+                    if self._drop_duplicate((finding.get("_app_guid"),
+                                             finding.get("_sandbox_guid"), uid)):
+                        continue
+                    is_dup = True
+                self._seen_uid.setdefault(uid, digest)
+            if not _row_passes_filters(row, self._status_filter, self._filters):
                 self.filtered_out += 1
                 continue
+            if is_dup:
+                # Counted only when written, and marked so write_batch does
+                # not count it as a UID collision.
+                self.retained_dups += 1
+                row["_duplicate"] = True
             self.rows.append(row)
 
 
@@ -2799,11 +3369,14 @@ class StreamingExporter:
         dedup: bool = False,
         excel_bom: bool = False,
         raw_cells: bool = False,
+        iac_history: bool = False,
+        filters: Optional[dict[str, Any]] = None,
     ) -> None:
         self.csv_path = csv_path
         self.recon_path = recon_path
         self.tracker = tracker
         self.status_filter = status_filter
+        self.filters = filters or {}
         self.dedup = dedup
         self.raw_cells = raw_cells
         # Plain utf-8 by default. utf-8-sig makes Excel happy but prefixes a
@@ -2825,26 +3398,28 @@ class StreamingExporter:
         self.duplicates_removed = 0
         self.by_scan_type: CollCounter = CollCounter()
         self.recon_written = 0
+        self.recon_status: CollCounter = CollCounter()
         self._duplicate_samples: list[tuple] = []
-        # Finding UID collision tracking. For API findings a collision can
-        # only occur inside one application's batch, so a per-batch set is
-        # exact. IaC findings for one asset can span several scan records
-        # (batches), so IaC UIDs are tracked across the whole run. IaC
-        # volume is small enough that this stays cheap.
+        # Finding UID collision tracking. API finding UIDs contain the app
+        # GUID and each app is fetched once (the app list is checked by GUID),
+        # so a per-batch set is exact. IaC findings for one asset can span
+        # several scan records (batches), so IaC UIDs are tracked run-wide.
         self.uid_collisions = 0
         self._uid_collision_samples: list[tuple[str, str]] = []
         self._iac_uids: set[str] = set()
+        self.iac_history = iac_history
         self._lock = threading.Lock()
         self._closed = False
 
     @staticmethod
-    def _open_temp(final_path: str, encoding: str, newline: Optional[str]) -> tuple[str, Any]:
+    def _open_temp(final_path: str, encoding: str, newline: Optional[str],
+                   errors: str = "strict") -> tuple[str, Any]:
         """Create an exclusive 0600 temp file next to *final_path*."""
         directory = os.path.dirname(os.path.abspath(final_path))
         fd, tmp = tempfile.mkstemp(
             prefix=os.path.basename(final_path) + ".", suffix=".tmp", dir=directory)
         try:
-            fh = os.fdopen(fd, "w", encoding=encoding, newline=newline)
+            fh = os.fdopen(fd, "w", encoding=encoding, newline=newline, errors=errors)
         except Exception:
             os.close(fd)
             raise
@@ -2856,8 +3431,9 @@ class StreamingExporter:
             self._csv_fh, fieldnames=CSV_FIELDNAMES, extrasaction="ignore")
         self._csv_writer.writeheader()
 
+        # Recon rows carry names and error text; never fail on an odd character.
         self._recon_tmp, self._recon_fh = self._open_temp(
-            self.recon_path, self._encoding, "")
+            self.recon_path, self._encoding, "", errors="backslashreplace")
         self._recon_writer = csv.DictWriter(
             self._recon_fh, fieldnames=RECON_FIELDNAMES, extrasaction="ignore")
         self._recon_writer.writeheader()
@@ -2876,25 +3452,27 @@ class StreamingExporter:
         Safe to call and fill from worker threads.
         """
         return PreparedBatch(self.tracker, self.status_filter, self.dedup,
-                             bool(self.raw_json_path))
+                             bool(self.raw_json_path), self.filters)
 
-    def write_batch(self, raw_findings: "list[dict[str, Any]] | PreparedBatch") -> None:
+    def write_batch(self, raw_findings: "list[dict[str, Any]] | PreparedBatch") -> bool:
         """Write one application's findings: raw dicts or a PreparedBatch.
 
         Duplicate detection is exact despite streaming: a duplicate can only
         arise within one (app, sandbox, scan_type), and all of an
         application's contexts are fetched by a single worker, so the whole
-        equivalence class is present in this batch.
+        equivalence class is present in this batch. Returns True when the
+        batch wrote duplicate or UID-colliding rows (a DUPLICATE /
+        UID_COLLISION reconciliation row is written for each).
         """
         if isinstance(raw_findings, PreparedBatch):
             batch = raw_findings
         else:
             if not raw_findings:
-                return
+                return False
             batch = self.new_batch()
             batch.add(raw_findings)
         if not batch.retrieved:
-            return
+            return False
 
         with self._lock:
             if self._raw_fh:
@@ -2909,6 +3487,10 @@ class StreamingExporter:
             self.duplicates_removed += batch.duplicates_removed
             self.rows_filtered_out += batch.filtered_out
 
+            rows = batch.rows
+            name = batch.app_name or (rows[0].get("Application Name") if rows else None)
+            guid = rows[0].get("Application ID") if rows else None
+            problems: list[dict[str, Any]] = []
             if batch.retained_dups:
                 # The key includes app, context and scan type, so a duplicate
                 # is the same finding written twice: the CSV is not a clean
@@ -2916,41 +3498,125 @@ class StreamingExporter:
                 # are removed and the output is clean; a repeated API page
                 # (the usual cause) has already failed its context in
                 # paginate(), so that is not counted a second time here.
-                self.tracker.record_failure(
-                    f"duplicates[{batch.app_name or '?'}]",
-                    f"{batch.retained_dups} duplicate finding row(s) written; "
-                    f"re-run, or pass --dedup to drop them")
+                detail = (f"{batch.retained_dups} duplicate finding row(s) written; "
+                          f"re-run, or pass --dedup to drop them")
+                self.tracker.record_failure(f"duplicates[{name or '?'}]", detail)
+                problems.append(_batch_recon(name, guid, "duplicates", "DUPLICATE",
+                                             batch.retained_dups, detail))
 
-            rows = batch.rows
             batch_uids: set[str] = set()
+            distinct = 0
+            _split_agent_collisions(rows)
             for row in rows:
                 uid = row.get("Finding UID")
                 if not uid:
                     continue
-                pool = self._iac_uids if row.get("Scan Type") == "IAC" else batch_uids
-                if uid in pool:
+                if uid in batch_uids:
+                    # A retained API duplicate is reported above, not here.
+                    hit = True
+                    if not row.get("_duplicate"):
+                        distinct += 1
+                elif row.get("Scan Type") == "IAC" and uid in self._iac_uids:
+                    # The same IaC finding in two scans of an asset is history
+                    # (--iac-all-scans); without it, two records collided.
+                    hit = True
+                    if not self.iac_history:
+                        distinct += 1
+                else:
+                    hit = False
+                if hit:
                     self.uid_collisions += 1
                     if len(self._uid_collision_samples) < 20:
                         self._uid_collision_samples.append(
                             (uid, str(row.get("Finding Key"))))
-                else:
-                    pool.add(uid)
+                    continue
+                batch_uids.add(uid)
+                if row.get("Scan Type") == "IAC":
+                    self._iac_uids.add(uid)
+            if distinct > 0:
+                detail = (f"{distinct} row(s) share a Finding UID with a different record; "
+                          f"a consumer keyed on Finding UID would keep only one of them")
+                self.tracker.record_failure(f"uid-collisions[{name or '?'}]", detail)
+                problems.append(_batch_recon(name, guid, "uid-collisions", "UID_COLLISION",
+                                             distinct, detail))
+            self._write_recon_locked(problems)
 
             rows.sort(key=_sort_key)
+            self._write_rows(rows, batch.app_name)
             for row in rows:
-                self._csv_writer.writerow(
-                    row if self.raw_cells else _csv_safe_row(row, CSV_FIELDNAMES))
                 self.by_scan_type[str(row.get("Scan Type"))] += 1
             self.rows_written += len(rows)
+        return bool(problems)
+
+    def _render(self, rows: list[dict[str, Any]]) -> str:
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=CSV_FIELDNAMES, extrasaction="ignore")
+        for row in rows:
+            writer.writerow(row if self.raw_cells else _csv_safe_row(row, CSV_FIELDNAMES))
+        return buf.getvalue()
+
+    def _write_rows(self, rows: list[dict[str, Any]], app_name: Optional[str]) -> None:
+        """Write one batch in one piece: all of its rows or none of them.
+
+        A failed write is rolled back, so the published CSV never holds part
+        of an application and rows_written always matches the file.
+        """
+        fh = self._csv_fh
+        data = self._render(rows)
+        pos = fh.tell()
+        try:
+            try:
+                fh.write(data)
+            except UnicodeEncodeError:
+                fh.seek(pos)
+                fh.truncate()
+                fh.write(self._render(self._escape_unencodable(rows, app_name)))
+        except BaseException:
+            fh.seek(pos)
+            fh.truncate()
+            raise
+
+    def _escape_unencodable(self, rows: list[dict[str, Any]],
+                            app_name: Optional[str]) -> list[dict[str, Any]]:
+        """Copies of *rows* with text the CSV encoding cannot hold (e.g. a lone
+        surrogate from the API) written as backslash escapes, with a note."""
+        enc = self._encoding
+        out: list[dict[str, Any]] = []
+        hit = 0
+        for row in rows:
+            fixed: dict[str, Any] = {}
+            for key, val in row.items():
+                if isinstance(val, str):
+                    try:
+                        val.encode(enc)
+                    except UnicodeEncodeError:
+                        fixed[key] = val.encode(enc, "backslashreplace").decode(enc)
+            if fixed:
+                hit += 1
+                note = "UNENCODABLE_TEXT: characters written as backslash escapes"
+                prior = fixed.get("Export Notes", row.get("Export Notes"))
+                fixed["Export Notes"] = f"{prior}; {note}" if prior else note
+                row = {**row, **fixed}
+            out.append(row)
+        if hit:
+            self.tracker.record_warning(
+                f"csv[{app_name or '?'}]",
+                f"{hit} row(s) had text the CSV encoding cannot hold; written as "
+                f"backslash escapes (see Export Notes)")
+        return out
 
     def write_recon(self, rows: list[dict[str, Any]]) -> None:
         if not rows:
             return
         with self._lock:
-            for row in rows:
-                self._recon_writer.writerow(
-                    row if self.raw_cells else _csv_safe_row(row, RECON_FIELDNAMES))
-            self.recon_written += len(rows)
+            self._write_recon_locked(rows)
+
+    def _write_recon_locked(self, rows: list[dict[str, Any]]) -> None:
+        for row in rows:
+            self._recon_writer.writerow(
+                row if self.raw_cells else _csv_safe_row(row, RECON_FIELDNAMES))
+            self.recon_status[str(row.get("Status"))] += 1
+        self.recon_written += len(rows)
 
     def _publish_one(self, tmp: str, final: str) -> None:
         """os.replace with a few retries for Windows sharing violations."""
@@ -2985,9 +3651,10 @@ class StreamingExporter:
                 fh.close()
 
         if not publish:
-            print(f"\n  Export aborted. Partial data left at:\n"
-                  f"    {self._csv_tmp}\n"
-                  f"  The previous {self.csv_path} was NOT overwritten.")
+            temps = [t for t in (self._csv_tmp, self._recon_tmp, self._raw_tmp) if t]
+            print("\n  Export aborted. Partial data left at:\n"
+                  + "".join(f"    {t}\n" for t in temps)
+                  + f"  The previous {self.csv_path} was NOT overwritten.")
             return
 
         stuck: list[str] = []
@@ -2997,7 +3664,7 @@ class StreamingExporter:
             if tmp and final:
                 try:
                     self._publish_one(tmp, final)
-                except PermissionError as exc:
+                except OSError as exc:  # locked, or e.g. a directory on POSIX
                     stuck.append(f"{final}: finished data is in {tmp} ({exc.strerror or exc})")
         if stuck:
             raise PublishError("; ".join(stuck))
@@ -3106,8 +3773,8 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         p.error(f"--page-size must be between 1 and {MAX_PAGE_SIZE}")
     if args.max_workers < 1:
         p.error("--max-workers must be at least 1")
-    if args.rate_limit <= 0:
-        p.error("--rate-limit must be greater than 0")
+    if not math.isfinite(args.rate_limit) or args.rate_limit <= 0:
+        p.error("--rate-limit must be a number greater than 0")
     # 0 used to mean "all apps" (falsy) and -1 silently dropped the last app.
     if args.max_apps is not None and args.max_apps < 1:
         p.error("--max-apps must be at least 1")
@@ -3121,7 +3788,50 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 # ---------------------------------------------------------------------------
 
 def main() -> int:
+    # A redirected Windows stdout is cp1252: a tenant name it cannot encode
+    # must print as an escape, not raise inside a worker and drop its rows.
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        try:
+            if reconfigure:
+                reconfigure(errors="backslashreplace")
+        except (ValueError, io.UnsupportedOperation):
+            pass
+    try:
+        return _main()
+    except VeracodeAPISigningException as exc:
+        # Raised by the HMAC signer on the first request (no or bad credentials).
+        print(f"\nFATAL: Veracode API credentials: {exc}")
+        print("Set VERACODE_API_ID / VERACODE_API_KEY or ~/.veracode/credentials "
+              "(see README, Prerequisites).\n")
+        return 1
+    finally:
+        _STOP.clear()  # a Ctrl-C must not poison a later run in this process
+
+
+def _output_problem(path: str) -> Optional[str]:
+    """Why *path* cannot take the export, or None. Checked before any request."""
+    if os.path.isdir(path):
+        return "is a directory"
+    folder = os.path.dirname(os.path.abspath(path))
+    if not os.path.isdir(folder):
+        return f"folder {folder} does not exist"
+    try:
+        fd, probe = tempfile.mkstemp(prefix=".write-test.", dir=folder)
+        os.close(fd)
+        os.remove(probe)
+    except OSError as exc:
+        return f"folder {folder} is not writable ({exc.strerror or exc})"
+    return None
+
+
+def _main() -> int:
     args = _parse_args()
+    # A bad --output used to surface only at publish time, after the whole run.
+    problem = _output_problem(args.output)
+    if problem:
+        print(f"ERROR: --output {args.output} {problem}")
+        return 2
 
     apply_credential_aliases()
     configure_api_base(resolve_api_base())
@@ -3161,6 +3871,13 @@ def main() -> int:
 
     fetch_api_findings = not requested_types or bool(set(requested_types) & API_SCAN_TYPES)
     fetch_iac = not requested_types or "IAC" in requested_types
+    # IaC rows have no CWE and no policy result, so these filters drop all of them.
+    iac_excluded_by = ", ".join(name for name, on in (
+        ("--cwe", args.cwe), ("--violates-policy", args.violates_policy)) if on)
+    if fetch_iac and iac_excluded_by:
+        fetch_iac = False
+    else:
+        iac_excluded_by = ""
     # The SCA workspace and Dynamic Analysis lookups only build deep links for
     # their own scan type; skip their tenant-wide fan-out when not requested.
     fetch_sca_links = not requested_types or "SCA" in requested_types
@@ -3202,6 +3919,7 @@ def main() -> int:
     sca_map: dict[str, dict[str, str]] = {}
     da_map: dict[str, list[dict[str, Any]]] = {}
     applications: list[dict[str, Any]] = []
+    apps_discovered: Optional[int] = None
 
     session = create_session(ca_cert=args.ca_cert)
     try:
@@ -3209,18 +3927,26 @@ def main() -> int:
             print("=" * 70)
             print("  FETCHING SCA WORKSPACE MAPPINGS")
             print("=" * 70)
-            sca_map = get_sca_workspaces(session, args.sleep, rate_limiter, tracker,
-                                         max_workers=args.max_workers,
-                                         ca_cert=args.ca_cert)
+            try:
+                sca_map = get_sca_workspaces(session, args.sleep, rate_limiter, tracker,
+                                             max_workers=args.max_workers,
+                                             ca_cert=args.ca_cert)
+            except Exception as exc:  # links only: never abort the export
+                tracker.record_warning("sca-workspaces", f"{type(exc).__name__}: {exc}")
+                print(f"    WARNING: SCA workspace lookup failed (agent links only): {exc}")
             print("=" * 70 + "\n")
 
         if fetch_api_findings and fetch_da_links:
             print("=" * 70)
             print("  FETCHING DYNAMIC ANALYSIS MAPPINGS")
             print("=" * 70)
-            da_map = get_dynamic_analyses(session, args.sleep, rate_limiter, tracker,
-                                          max_workers=args.max_workers,
-                                          ca_cert=args.ca_cert)
+            try:
+                da_map = get_dynamic_analyses(session, args.sleep, rate_limiter, tracker,
+                                              max_workers=args.max_workers,
+                                              ca_cert=args.ca_cert)
+            except Exception as exc:  # links only: never abort the export
+                tracker.record_warning("dynamic-analyses", f"{type(exc).__name__}: {exc}")
+                print(f"    WARNING: Dynamic Analysis lookup failed (links only): {exc}")
             if da_map:
                 total_da = sum(len(v) for v in da_map.values())
                 print(f"  Found {total_da} Dynamic Analyses across {len(da_map)} applications")
@@ -3259,14 +3985,15 @@ def main() -> int:
                 print("Aborting rather than exporting a partial tenant.\n")
                 return 1
 
+            apps_discovered = len(applications)
             if args.app_name:
                 target_set = {n.strip() for n in args.app_name.split(",")}
                 applications = [
                     a for a in applications
-                    if a.get("profile", {}).get("name", "") in target_set
+                    if (a.get("profile") or {}).get("name", "") in target_set
                 ]
                 print(f"Filtered to {len(applications)} applications matching provided names\n")
-                found = {a.get("profile", {}).get("name", "") for a in applications}
+                found = {(a.get("profile") or {}).get("name", "") for a in applications}
                 missing = target_set - found
                 if missing:
                     print(f"WARNING: Could not find: {', '.join(sorted(missing))}\n")
@@ -3282,7 +4009,7 @@ def main() -> int:
     # --- Filter SCA map to relevant apps (link generation only) ---
     if sca_map and applications:
         app_guids = {a.get("guid") for a in applications if a.get("guid")}
-        app_names_lc = {a.get("profile", {}).get("name", "").lower() for a in applications}
+        app_names_lc = {_s((a.get("profile") or {}).get("name")).lower() for a in applications}
         app_names_lc.discard("")
         orig = len(sca_map)
         sca_map = {
@@ -3313,6 +4040,8 @@ def main() -> int:
         dedup=args.dedup,
         excel_bom=args.excel_bom,
         raw_cells=args.raw_cells,
+        iac_history=args.iac_all_scans,
+        filters=filters,
     )
 
     try:
@@ -3352,30 +4081,37 @@ def main() -> int:
                     for entry in itertools.islice(app_iter, window):
                         pending.append((entry[1], _submit(entry)))
 
-                    while pending:
-                        app, future = pending.popleft()
-                        name = app.get("profile", {}).get("name", "Unknown")
-                        try:
-                            findings, rows = future.result()
-                            exporter.write_recon(rows)
-                            findings_retrieved += len(findings)
-                            if findings:
-                                apps_with_findings += 1
-                            exporter.write_batch(findings)
-                            if any(r.get("Status") not in RECON_OK_STATUSES for r in rows):
+                    try:
+                        while pending:
+                            app, future = pending.popleft()
+                            name = (app.get("profile") or {}).get("name", "Unknown")
+                            try:
+                                findings, rows = future.result()
+                                exporter.write_recon(rows)
+                                findings_retrieved += len(findings)
+                                if findings:
+                                    apps_with_findings += 1
+                                batch_problem = exporter.write_batch(findings)
+                                if batch_problem or any(
+                                        r.get("Status") not in RECON_OK_STATUSES for r in rows):
+                                    apps_failed += 1
+                                else:
+                                    apps_ok += 1
+                                del findings, rows  # release before pulling the next
+                            except Exception as exc:
                                 apps_failed += 1
-                            else:
-                                apps_ok += 1
-                            del findings, rows  # release before pulling the next
-                        except Exception as exc:
-                            apps_failed += 1
-                            tracker.record_failure(
-                                f"application[{name}]", f"{type(exc).__name__}: {exc}")
-                            print(f"    ERROR processing {name}: {exc}\n")
+                                tracker.record_failure(
+                                    f"application[{name}]", f"{type(exc).__name__}: {exc}")
+                                print(f"    ERROR processing {name}: {exc}\n")
 
-                        nxt = next(app_iter, None)
-                        if nxt is not None:
-                            pending.append((nxt[1], _submit(nxt)))
+                            nxt = next(app_iter, None)
+                            if nxt is not None:
+                                pending.append((nxt[1], _submit(nxt)))
+                    except KeyboardInterrupt:
+                        # Queued apps never start; running ones fail fast on _STOP.
+                        _STOP.set()
+                        executor.shutdown(wait=False, cancel_futures=True)
+                        raise
             else:
                 print("\n  Skipping API findings fetch "
                       "(--scan-type does not include API scan types)\n")
@@ -3407,11 +4143,17 @@ def main() -> int:
                 )
 
                 if iac_records:
+                    # Flags that filter IaC rows client-side (IaC is not a Findings API type).
+                    iac_filtered = ", ".join(name for name, on in (
+                        ("--status", args.status), ("--severity", args.severity is not None),
+                        ("--severity-gte", args.severity_gte is not None),
+                        ("--cwe", args.cwe), ("--violates-policy", args.violates_policy),
+                    ) if on)
                     app_by_name: dict[str, dict] = {}
                     app_name_lc: dict[str, str] = {}
                     for app in applications:
                         prof = app.get("profile") or {}
-                        nm = prof.get("name", "Unknown")
+                        nm = prof.get("name") or "Unknown"
                         app_by_name[nm] = {"guid": app.get("guid"), "profile": prof}
                         app_name_lc[nm.lower()] = nm
 
@@ -3420,46 +4162,62 @@ def main() -> int:
                     unmatched: list[str] = []
 
                     for rec in iac_records:
-                        asset = rec.get("asset_name", "")
-                        info = app_by_name.get(asset)
-                        if not info:
-                            canonical = app_name_lc.get(asset.lower())
-                            if canonical:
-                                info = app_by_name[canonical]
+                        asset = _s(rec.get("asset_name"))
+                        # One bad record (odd asset name, unwritable cell) must not
+                        # abort the export: it becomes a FAILED recon row.
+                        try:
+                            info = app_by_name.get(asset)
+                            if not info:
+                                canonical = app_name_lc.get(asset.lower())
+                                if canonical:
+                                    info = app_by_name[canonical]
 
-                        if info:
-                            matched_name = info["profile"].get("name", asset)
-                            uid_app_key = info["guid"]
-                        else:
-                            uid_app_key = f"iac-asset:{str(asset).strip().lower()}"
-                            sid = rec.get("scan_id", asset)
-                            unmatched.append(asset)
-                            info = {"guid": str(sid),
-                                    "profile": {"name": asset,
-                                                "business_unit": {"name": "Unknown"},
-                                                "teams": []}}
-                            matched_name = asset
+                            matched = bool(info)
+                            if info:
+                                matched_name = info["profile"].get("name") or asset
+                            else:
+                                sid = rec.get("scan_id", asset)
+                                unmatched.append(asset)
+                                info = {"guid": str(sid),
+                                        "profile": {"name": asset,
+                                                    "business_unit": {"name": "Unknown"},
+                                                    "teams": []}}
+                                matched_name = asset
 
-                        iac_apps += 1
-                        recon_row = rec.get("_recon")
-                        if isinstance(recon_row, dict):
-                            if info.get("guid") and uid_app_key == info["guid"]:
-                                recon_row = {**recon_row, "Application GUID": info["guid"]}
-                            exporter.write_recon([recon_row])
-                        batch = []
-                        for iac_finding in rec.get("detailed_findings", []):
-                            try:
-                                batch.append(normalize_iac_finding(
-                                    iac_finding, rec, matched_name,
-                                    info["guid"], info["profile"],
-                                    app_key=uid_app_key))
-                            except Exception as exc:
-                                tracker.record_failure(
-                                    f"normalize-iac[{matched_name}]",
-                                    f"{type(exc).__name__}: {exc}")
-                            iac_count += 1
-                        exporter.write_batch(batch)
-                        findings_retrieved += len(batch)
+                            iac_apps += 1
+                            batch = []
+                            for iac_finding in rec.get("detailed_findings", []):
+                                try:
+                                    batch.append(normalize_iac_finding(
+                                        iac_finding, rec, matched_name,
+                                        info["guid"], info["profile"]))
+                                except Exception as exc:
+                                    tracker.record_failure(
+                                        f"normalize-iac[{matched_name}]",
+                                        f"{type(exc).__name__}: {exc}")
+                                iac_count += 1
+                            recon_row = rec.get("_recon")
+                            if isinstance(recon_row, dict):
+                                recon_row = dict(recon_row)
+                                if matched and info.get("guid"):
+                                    recon_row["Application GUID"] = info["guid"]
+                                if iac_filtered:
+                                    kept = sum(1 for r in batch
+                                               if _row_passes_filters(r, args.status, filters))
+                                    note = (f"client-side filters ({iac_filtered}): kept "
+                                            f"{kept} of {len(batch)}")
+                                    recon_row["Detail"] = "; ".join(
+                                        x for x in (recon_row.get("Detail"), note) if x)
+                            exporter.write_batch(batch)
+                            findings_retrieved += len(batch)
+                            if isinstance(recon_row, dict):
+                                exporter.write_recon([recon_row])
+                        except Exception as exc:
+                            detail = f"{type(exc).__name__}: {exc}"
+                            tracker.record_failure(f"iac-merge[{asset}]", detail)
+                            print(f"    ERROR merging IaC asset {asset}: {detail}")
+                            exporter.write_recon([_iac_recon_row(
+                                asset, rec.get("scan_id", ""), None, 0, 0, "FAILED", detail)])
 
                     print(f"\n  Processed {iac_apps} IaC assets")
                     print(f"  Added {iac_count} individual IaC findings")
@@ -3468,6 +4226,14 @@ def main() -> int:
                               f"application profile and used placeholders")
                 else:
                     print("  No IaC scan data found.\n")
+            elif iac_excluded_by:
+                detail = (f"IaC not fetched: {iac_excluded_by} excludes every IaC row "
+                          "(IaC findings have no CWE and no policy result)")
+                print(f"\n  {detail}\n")
+                tracker.record_recon(_iac_list_recon("SKIPPED", detail))
+
+            # Rows for work outside any app (IaC scan list / token).
+            exporter.write_recon(tracker.extra_recon)
 
     except KeyboardInterrupt:
         print("\n\n  INTERRUPTED by user. The destination file was not modified.")
@@ -3485,7 +4251,7 @@ def main() -> int:
     print("  DUPLICATE ANALYSIS")
     print("=" * 70)
     print(f"  Duplicate finding identities "
-          f"(app+context+scan_type+issue_id): {exporter.duplicates_seen}")
+          f"(app+context+scan_type+issue_id, or UID+content): {exporter.duplicates_seen}")
     for key in exporter.duplicate_samples[:5]:
         print(f"    {key}")
     if exporter.duplicates_removed:
@@ -3496,8 +4262,9 @@ def main() -> int:
     for uid, key in exporter.uid_collision_samples[:5]:
         print(f"    {uid}  {key}")
     if exporter.uid_collisions:
-        print("  Rows sharing a UID describe the same finding: API duplicates")
-        print("  (see above) or one IaC finding repeated across scans of an asset.")
+        print("  Shared UIDs are API duplicates (see above), distinct records the UID")
+        print("  cannot tell apart (run INCOMPLETE), or, with --iac-all-scans, one IaC")
+        print("  finding repeated across scans of an asset (by design).")
     print("=" * 70)
 
     # --- Outputs ---
@@ -3508,20 +4275,29 @@ def main() -> int:
     print(f"  Reconciliation: {recon_path} ({exporter.recon_written} request contexts)")
     if raw_path:
         print(f"  Raw JSONL     : {raw_path}")
-    if args.status:
-        print(f"  Client-side status filter '{args.status}' excluded "
-              f"{exporter.rows_filtered_out} rows")
+    if exporter.rows_filtered_out or args.status:
+        print(f"  Client-side filters excluded {exporter.rows_filtered_out} rows "
+              f"(--status; SCA --violates-policy; IaC severity/CWE/policy)")
 
     by_scan_type = exporter.by_scan_type
 
     print("\n" + "=" * 70)
     print("  EXPORT SUMMARY")
     print("=" * 70)
-    print(f"  Applications discovered   : {len(applications)}")
+    print(f"  Applications discovered   : "
+          f"{len(applications) if apps_discovered is None else apps_discovered}")
+    if apps_discovered is not None and apps_discovered != len(applications):
+        print(f"  Applications selected     : {len(applications)} "
+              f"(--app-name / --max-apps)")
     print(f"  Applications COMPLETE     : {apps_ok}")
     print(f"  Applications FAILED       : {apps_failed}")
     print(f"  Applications with findings: {apps_with_findings}")
     print(f"  Work contexts registered  : {exporter.recon_written}")
+    print("  Reconciliation statuses   : " + (", ".join(
+        f"{k} {v}" for k, v in sorted(exporter.recon_status.items())) or "none"))
+    if exporter.recon_status.get("NO_SCAN"):
+        print(f"  No scan (HTTP 404)        : {exporter.recon_status['NO_SCAN']} context(s), "
+              "read as nothing scanned (NO_SCAN rows; not a failure)")
     print(f"  API pages retrieved       : {tracker.pages_ok}")
     print(f"  API pages failed          : {tracker.pages_failed}")
     print(f"  Findings retrieved        : {findings_retrieved}")
@@ -3555,6 +4331,11 @@ def main() -> int:
             print(f"    - {m['scope']}: {m['detail']}")
         if len(tracker.mismatches) > 40:
             print(f"    ... and {len(tracker.mismatches) - 40} more")
+
+    if tracker.warnings:
+        print("\n  WARNINGS (no rows lost; links or cell text only):")
+        for w in tracker.warnings[:20]:
+            print(f"    - {w['scope']}: {w['detail'][:160]}")
 
     if tracker.clean:
         print("\n  RESULT: COMPLETE. Every request family succeeded, every")
