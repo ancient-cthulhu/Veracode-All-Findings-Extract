@@ -7,7 +7,7 @@ Exports Veracode findings for all scan types (SAST, DAST, SCA and SCA Agent, Man
 - **Concurrent:** thread pool with a bounded window, so memory stays flat on any tenant size
 - **Rate limited:** shared token bucket. A 429 on any thread pauses all threads
 - **Retries:** exponential backoff with jitter, honours `Retry-After` (up to 300 s; a longer one fails the request without pausing other workers), on 429/5xx/timeouts and dropped connections (including a TLS EOF). Certificate, URL and header errors fail at once
-- **Completeness checks:** every run ends `COMPLETE` or `INCOMPLETE` and exits non-zero if data is missing, including repeated or duplicated API pages, pages that come back empty while the API says more exist, a `total_elements` that changes during a walk, an unexpected 404, and two rows sharing a Finding UID
+- **Completeness checks:** every run ends `COMPLETE` or `INCOMPLETE` and exits non-zero if data is missing, including repeated or duplicated API pages, pages that come back empty while the API says more exist, a `total_elements` that changes during a walk, an unexpected 404 (a 404 on a never-scanned context is a visible `NO_SCAN` row instead), and two rows sharing a Finding UID
 - **Reconciliation CSV:** expected vs retrieved count per app/context/scan type, per sandbox list problem and per IaC scan
 - **Safe output:** atomic write, deterministic row order, a malformed finding never kills the export, spreadsheet formulas in cells are neutralised
 - **Finding UID:** tenant-wide unique, stable ID per finding
@@ -50,7 +50,7 @@ python script.py --include-sandbox --output full-export.csv   # full tenant audi
 echo "Exit code: $?"                                          # 0 = complete, 1 = incomplete
 ```
 
-After any run, check the reconciliation CSV for rows where Status is `MISMATCH` or `FAILED`.
+After any run, check the reconciliation CSV for rows where Status is `MISMATCH`, `FAILED`, `NOT_FOUND`, `DUPLICATE` or `UID_COLLISION`, and the FAILURES list in the summary (it also names causes without a row, e.g. an unreadable IaC `scanned_at`). `NO_SCAN` and `SKIPPED` rows are not failures.
 
 ## Arguments
 
@@ -107,8 +107,8 @@ IaC: critical=5, high=4, medium=3, low=2, negligible=1, unknown=0.
 
 |Code|Meaning                                                          |
 |----|-----------------------------------------------------------------|
-|0   |Complete: all requests succeeded and all findings are in the CSV |
-|1   |Incomplete: check the reconciliation CSV. Do not treat as authoritative. Also used when the finished CSV could not replace a locked file (the temp file path is printed)|
+|0   |Complete: all findings requests succeeded and all findings are in the CSV (link-lookup failures are WARNINGS; 404s read as no scan are `NO_SCAN` rows)|
+|1   |Incomplete: check the reconciliation CSV and the FAILURES list in the summary. Do not treat as authoritative. Also used when the finished CSV could not replace a locked file (the temp file path is printed)|
 |2   |Invalid arguments, or `--output` is a folder / in a missing or read-only folder (checked before any request)|
 |130 |Interrupted (Ctrl-C): queued apps are cancelled, running requests stop, previous output file left untouched (temp files are listed)|
 
@@ -249,7 +249,7 @@ For a full tenant extract including closed and mitigated history, consider the R
 |IaC auth failed             |Account has Container Security access. Token comes from `/api/authn/v2/principal` and auto-refreshes|
 |0 applications              |Accounts are team-scoped unless they have No Team Restrictions (see Prerequisites). Check the `API Base` line in the banner matches your region (set `VERACODE_API_BASE` if not). A 404 on the application list stops the run (exit 1). Test with `--max-apps 5`|
 |429s persist                |Lower `--rate-limit` and `--max-workers`, no parallel runs on the same account. A `Retry-After` above 300 s fails the request instead of waiting|
-|Run INCOMPLETE              |Filter reconciliation CSV: `FAILED` = request failed after all retries or the API returned inconsistent pages (repeated records, `total_elements` changed mid-walk, empty pages while more was advertised), `MISMATCH` = API total differs from retrieved (data changed mid-run or throttling), `NOT_FOUND` = unexpected 404. `uid-collisions[...]` in FAILURES = two records share a Finding UID. Re-run with lower rate|
+|Run INCOMPLETE              |Filter reconciliation CSV: `FAILED` = request failed after all retries or the API returned inconsistent pages (repeated records, `total_elements` changed mid-walk, empty pages while more was advertised), `MISMATCH` = API total differs from retrieved (data changed mid-run or throttling), `NOT_FOUND` = unexpected 404, `UID_COLLISION` / `DUPLICATE` = two records share a Finding UID / one record written twice (also `uid-collisions[...]` / `duplicates[...]` in FAILURES). Re-run with lower rate|
 |"could not be published"    |The output CSV was open (e.g. in Excel). Close it, then rename the printed temp file or re-run|
 |Cells start with `'`        |Formula neutralisation. Use `--raw-cells` for programmatic imports|
 |Fewer findings than platform|`--include-sandbox`, reconciliation failures, Why counts differ from the UI above|
