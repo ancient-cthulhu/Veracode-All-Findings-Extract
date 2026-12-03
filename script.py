@@ -741,18 +741,17 @@ def _has_next(data: dict) -> bool:
 def _record_identity(record: Any) -> Any:
     """Identity used to spot a record served twice during one walk.
 
-    Findings with ``issue_id`` use it; SCA findings (no issue_id in the spec)
-    use their UID identity; applications and sandboxes their GUID. Anything
-    else is a hash of the whole record. A content hash would miss a record
-    updated between pages and served twice.
+    Findings with ``issue_id`` use it; applications and sandboxes their GUID.
+    SCA findings (no issue_id in the spec) use the whole record, tagged
+    ``sca``: two distinct records sharing a Finding UID are then exported and
+    reported as a UID collision, wherever the page boundary falls. Anything
+    else is a hash of the whole record.
     """
     if isinstance(record, dict):
         if not _blank(record.get("issue_id")):
             return ("issue", _s(record.get("scan_type")), _s(record.get("issue_id")))
         if _s(record.get("scan_type")).upper() == "SCA":
-            sid = _sca_identity(record.get("finding_details") or {}, record.get("description"))
-            if sid:
-                return ("sca", sid)
+            return ("sca", _record_hash(record)[1])
         if "scan_type" not in record and not _blank(record.get("guid")):
             return ("guid", _s(record.get("guid")))
     return _record_hash(record)
@@ -902,8 +901,8 @@ def paginate(
                 raise FetchError(
                     f"{scope} page {page}: repeated page (all {len(ids)} records "
                     f"were already returned by an earlier page)")
-            # Two SCA records on one page may share an identity (reported later
-            # as a Finding UID collision); paging drift only shows across pages.
+            # Identical SCA records on one page are reported later as
+            # duplicates (--dedup drops them); paging drift only shows across pages.
             in_page = sum(n - 1 for i, n in CollCounter(ids).items()
                           if n > 1 and i[0] != "sca")
             if repeats or in_page:
