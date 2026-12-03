@@ -6,7 +6,7 @@ Exports Veracode findings for all scan types (SAST, DAST, SCA and SCA Agent, Man
 
 - **Concurrent:** thread pool with a bounded window, so memory stays flat on any tenant size
 - **Rate limited:** shared token bucket. A 429 on any thread pauses all threads
-- **Retries:** exponential backoff with jitter, honours `Retry-After` (up to 300 s; a longer one fails the request), on 429/5xx/timeouts. TLS, URL and header errors fail at once
+- **Retries:** exponential backoff with jitter, honours `Retry-After` (up to 300 s; a longer one fails the request without pausing other workers), on 429/5xx/timeouts and dropped connections (including a TLS EOF). Certificate, URL and header errors fail at once
 - **Completeness checks:** every run ends `COMPLETE` or `INCOMPLETE` and exits non-zero if data is missing, including repeated or duplicated API pages, pages that come back empty while the API says more exist, a `total_elements` that changes during a walk, an unexpected 404, and two rows sharing a Finding UID
 - **Reconciliation CSV:** expected vs retrieved count per app/context/scan type, per sandbox list problem and per IaC scan
 - **Safe output:** atomic write, deterministic row order, a malformed finding never kills the export, spreadsheet formulas in cells are neutralised
@@ -85,7 +85,7 @@ After any run, check the reconciliation CSV for rows where Status is `MISMATCH` 
 
 |Argument           |Default |Description                                          |
 |-------------------|--------|-----------------------------------------------------|
-|`--rate-limit`     |3.5     |Requests/sec (210/min, under Veracode's 250/min)     |
+|`--rate-limit`     |3.5     |Requests/sec (210/min, under Veracode's 250/min). Any number above 0, e.g. 0.5|
 |`--max-workers`    |8       |Concurrent threads. The rate limit still caps requests/sec; 8 keeps 3.5 req/s saturated up to ~2.3 s per page|
 |`--page-size`      |500     |Records per page (1-500)                             |
 |`--max-attempts`   |6       |Attempts per request (1 or more)                     |
@@ -109,8 +109,8 @@ IaC: critical=5, high=4, medium=3, low=2, negligible=1, unknown=0.
 |----|-----------------------------------------------------------------|
 |0   |Complete: all requests succeeded and all findings are in the CSV |
 |1   |Incomplete: check the reconciliation CSV. Do not treat as authoritative. Also used when the finished CSV could not replace a locked file (the temp file path is printed)|
-|2   |Invalid arguments                                                |
-|130 |Interrupted: previous output file left untouched                 |
+|2   |Invalid arguments, or `--output` is a folder / in a missing or read-only folder (checked before any request)|
+|130 |Interrupted (Ctrl-C): queued apps are cancelled, running requests stop, previous output file left untouched (temp files are listed)|
 
 Use the exit code to gate pipelines. Auth failures (401/403) are fatal, never retried, and never produce an empty CSV marked as success.
 

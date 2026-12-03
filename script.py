@@ -18,10 +18,12 @@ import hashlib
 import html
 import io
 import json
+import math
 import os
 import random
 import re
 import itertools
+import ssl
 import sys
 import tempfile
 import threading
@@ -112,6 +114,33 @@ PERMANENT_REQUEST_ERRORS: tuple[type[BaseException], ...] = (
     requests.exceptions.InvalidSchema,
     requests.exceptions.InvalidHeader,
 )
+
+
+def _transient_tls(exc: BaseException) -> bool:
+    """True for a TLS EOF / reset (SSLEOFError) anywhere in the cause chain.
+
+    That is a dropped connection, retried like any connection error;
+    certificate and protocol errors stay permanent.
+    """
+    seen: set[int] = set()
+    todo: list[Any] = [exc]
+    while todo and len(seen) < 20:
+        cur = todo.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, ssl.SSLEOFError):
+            return True
+        if isinstance(cur, BaseException):
+            todo.extend(a for a in cur.args if isinstance(a, BaseException))
+            todo.extend((getattr(cur, "reason", None), cur.__cause__, cur.__context__))
+    text = str(exc)
+    return "UNEXPECTED_EOF_WHILE_READING" in text or "EOF occurred in violation" in text
+
+
+# Set on Ctrl-C: queued work is cancelled and running workers fail their next
+# request at once instead of finishing the whole application.
+_STOP = threading.Event()
 
 # Veracode documents a 250 request/minute guidance. Warn above this.
 SAFE_RPS = 4.0
@@ -496,8 +525,10 @@ class RateLimiter:
 
     def __init__(self, requests_per_second: float = 3.5) -> None:
         self._rps = requests_per_second
-        self._tokens = float(requests_per_second)
-        self._max_tokens = float(requests_per_second)
+        # At least one token: below 1 req/s a bucket of rps tokens never
+        # holds a whole one, and acquire() would wait forever.
+        self._max_tokens = max(1.0, float(requests_per_second))
+        self._tokens = self._max_tokens
         self._last_update = time.monotonic()
         self._pause_until = 0.0
         self._lock = threading.Lock()
@@ -517,6 +548,8 @@ class RateLimiter:
     def acquire(self) -> None:
         """Block until a token is available, then consume it."""
         while True:
+            if _STOP.is_set():
+                return  # Ctrl-C: the caller fails the request at once
             with self._lock:
                 now = time.monotonic()
 
@@ -607,14 +640,18 @@ def request_with_retry(
     for attempt in range(1, max_attempts + 1):
         if rate_limiter:
             rate_limiter.acquire()
+        if _STOP.is_set():
+            raise FetchError(f"{scope}: interrupted (Ctrl-C)")
 
         retry_after: Optional[float] = None
         try:
             resp = session.get(url, **kwargs)
         except PERMANENT_REQUEST_ERRORS as exc:
-            raise FetchError(
-                f"{scope}: {type(exc).__name__} (not retried): {str(exc)[:200]}"
-            ) from exc
+            if not _transient_tls(exc):
+                raise FetchError(
+                    f"{scope}: {type(exc).__name__} (not retried): {str(exc)[:200]}"
+                ) from exc
+            last_detail = f"{type(exc).__name__}: {str(exc)[:200]}"
         except requests.RequestException as exc:
             last_detail = f"{type(exc).__name__}: {str(exc)[:200]}"
         else:
@@ -643,14 +680,16 @@ def request_with_retry(
                 )
             last_detail = f"HTTP {resp.status_code}"
             retry_after = _retry_after_seconds(resp)
-            if resp.status_code == 429 and rate_limiter:
-                # Stall every worker, not just this one (pause() is capped).
-                rate_limiter.pause(retry_after if retry_after is not None else 30.0)
+            # Checked before pause(): a wait we will not do must not stall
+            # every other worker for MAX_RETRY_AFTER either.
             if retry_after is not None and retry_after > MAX_RETRY_AFTER:
                 raise FetchError(
                     f"{scope}: HTTP {resp.status_code} with Retry-After "
                     f"{retry_after:.0f}s, above the {MAX_RETRY_AFTER:.0f}s cap; "
                     f"not waiting")
+            if resp.status_code == 429 and rate_limiter:
+                # Stall every worker, not just this one (pause() is capped).
+                rate_limiter.pause(retry_after if retry_after is not None else 30.0)
 
         if tracker:
             tracker.record_retry(was_rate_limit=last_detail == "HTTP 429")
@@ -2885,19 +2924,24 @@ def _fetch_iac_data_live(
             ): rec
             for idx, rec in enumerate(records, 1)
         }
-        for future in as_completed(future_to_record):
-            rec = future_to_record[future]
-            try:
-                detailed_records.append(future.result())
-            except Exception as exc:
-                name = rec.get("asset_name", "Unknown")
-                tracker.record_failure(f"iac-scan[{name}]", f"{type(exc).__name__}: {exc}")
-                print(f"    ERROR processing {name}: {exc}")
-                detailed_records.append({
-                    **rec, "detailed_findings": [],
-                    "_recon": _iac_recon_row(name, rec.get("scan_id", ""), None, 0, 0,
-                                             "FAILED", f"{type(exc).__name__}: {exc}"),
-                })
+        try:
+            for future in as_completed(future_to_record):
+                rec = future_to_record[future]
+                try:
+                    detailed_records.append(future.result())
+                except Exception as exc:
+                    name = rec.get("asset_name", "Unknown")
+                    tracker.record_failure(f"iac-scan[{name}]", f"{type(exc).__name__}: {exc}")
+                    print(f"    ERROR processing {name}: {exc}")
+                    detailed_records.append({
+                        **rec, "detailed_findings": [],
+                        "_recon": _iac_recon_row(name, rec.get("scan_id", ""), None, 0, 0,
+                                                 "FAILED", f"{type(exc).__name__}: {exc}"),
+                    })
+        except KeyboardInterrupt:
+            _STOP.set()
+            executor.shutdown(wait=False, cancel_futures=True)
+            raise
 
     # as_completed yields in thread-completion order; sort so the IaC block
     # of the CSV is reproducible run to run.
@@ -3451,9 +3495,10 @@ class StreamingExporter:
                 fh.close()
 
         if not publish:
-            print(f"\n  Export aborted. Partial data left at:\n"
-                  f"    {self._csv_tmp}\n"
-                  f"  The previous {self.csv_path} was NOT overwritten.")
+            temps = [t for t in (self._csv_tmp, self._recon_tmp, self._raw_tmp) if t]
+            print("\n  Export aborted. Partial data left at:\n"
+                  + "".join(f"    {t}\n" for t in temps)
+                  + f"  The previous {self.csv_path} was NOT overwritten.")
             return
 
         stuck: list[str] = []
@@ -3463,7 +3508,7 @@ class StreamingExporter:
             if tmp and final:
                 try:
                     self._publish_one(tmp, final)
-                except PermissionError as exc:
+                except OSError as exc:  # locked, or e.g. a directory on POSIX
                     stuck.append(f"{final}: finished data is in {tmp} ({exc.strerror or exc})")
         if stuck:
             raise PublishError("; ".join(stuck))
@@ -3572,8 +3617,8 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         p.error(f"--page-size must be between 1 and {MAX_PAGE_SIZE}")
     if args.max_workers < 1:
         p.error("--max-workers must be at least 1")
-    if args.rate_limit <= 0:
-        p.error("--rate-limit must be greater than 0")
+    if not math.isfinite(args.rate_limit) or args.rate_limit <= 0:
+        p.error("--rate-limit must be a number greater than 0")
     # 0 used to mean "all apps" (falsy) and -1 silently dropped the last app.
     if args.max_apps is not None and args.max_apps < 1:
         p.error("--max-apps must be at least 1")
@@ -3604,10 +3649,33 @@ def main() -> int:
         print("Set VERACODE_API_ID / VERACODE_API_KEY or ~/.veracode/credentials "
               "(see README, Prerequisites).\n")
         return 1
+    finally:
+        _STOP.clear()  # a Ctrl-C must not poison a later run in this process
+
+
+def _output_problem(path: str) -> Optional[str]:
+    """Why *path* cannot take the export, or None. Checked before any request."""
+    if os.path.isdir(path):
+        return "is a directory"
+    folder = os.path.dirname(os.path.abspath(path))
+    if not os.path.isdir(folder):
+        return f"folder {folder} does not exist"
+    try:
+        fd, probe = tempfile.mkstemp(prefix=".write-test.", dir=folder)
+        os.close(fd)
+        os.remove(probe)
+    except OSError as exc:
+        return f"folder {folder} is not writable ({exc.strerror or exc})"
+    return None
 
 
 def _main() -> int:
     args = _parse_args()
+    # A bad --output used to surface only at publish time, after the whole run.
+    problem = _output_problem(args.output)
+    if problem:
+        print(f"ERROR: --output {args.output} {problem}")
+        return 2
 
     apply_credential_aliases()
     configure_api_base(resolve_api_base())
@@ -3850,30 +3918,36 @@ def _main() -> int:
                     for entry in itertools.islice(app_iter, window):
                         pending.append((entry[1], _submit(entry)))
 
-                    while pending:
-                        app, future = pending.popleft()
-                        name = (app.get("profile") or {}).get("name", "Unknown")
-                        try:
-                            findings, rows = future.result()
-                            exporter.write_recon(rows)
-                            findings_retrieved += len(findings)
-                            if findings:
-                                apps_with_findings += 1
-                            exporter.write_batch(findings)
-                            if any(r.get("Status") not in RECON_OK_STATUSES for r in rows):
+                    try:
+                        while pending:
+                            app, future = pending.popleft()
+                            name = (app.get("profile") or {}).get("name", "Unknown")
+                            try:
+                                findings, rows = future.result()
+                                exporter.write_recon(rows)
+                                findings_retrieved += len(findings)
+                                if findings:
+                                    apps_with_findings += 1
+                                exporter.write_batch(findings)
+                                if any(r.get("Status") not in RECON_OK_STATUSES for r in rows):
+                                    apps_failed += 1
+                                else:
+                                    apps_ok += 1
+                                del findings, rows  # release before pulling the next
+                            except Exception as exc:
                                 apps_failed += 1
-                            else:
-                                apps_ok += 1
-                            del findings, rows  # release before pulling the next
-                        except Exception as exc:
-                            apps_failed += 1
-                            tracker.record_failure(
-                                f"application[{name}]", f"{type(exc).__name__}: {exc}")
-                            print(f"    ERROR processing {name}: {exc}\n")
+                                tracker.record_failure(
+                                    f"application[{name}]", f"{type(exc).__name__}: {exc}")
+                                print(f"    ERROR processing {name}: {exc}\n")
 
-                        nxt = next(app_iter, None)
-                        if nxt is not None:
-                            pending.append((nxt[1], _submit(nxt)))
+                            nxt = next(app_iter, None)
+                            if nxt is not None:
+                                pending.append((nxt[1], _submit(nxt)))
+                    except KeyboardInterrupt:
+                        # Queued apps never start; running ones fail fast on _STOP.
+                        _STOP.set()
+                        executor.shutdown(wait=False, cancel_futures=True)
+                        raise
             else:
                 print("\n  Skipping API findings fetch "
                       "(--scan-type does not include API scan types)\n")
