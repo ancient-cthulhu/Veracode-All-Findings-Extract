@@ -1973,13 +1973,12 @@ def _fetch_findings_context(
         print(f"    ! MISMATCH {scope}: expected {expected}, got {len(findings)}")
 
     if sca_policy_filter:
-        # Reconciliation compares the unfiltered walk with total_elements;
-        # the policy filter is applied afterwards, like --status.
-        kept = [f for f in findings if f.get("violates_policy") is True]
-        note = (f"--violates-policy applied client-side: kept {len(kept)} "
+        # Only the note here: the rows are dropped with the other client-side
+        # filters, so Retrieved and "Findings retrieved" stay pre-filter.
+        kept = sum(1 for f in findings if f.get("violates_policy") is True)
+        note = (f"--violates-policy applied client-side: kept {kept} "
                 f"of {len(findings)}")
         recon["Detail"] = f"{recon['Detail']}; {note}" if recon["Detail"] else note
-        findings = kept
 
     if findings:
         print(f"    [{context_label}|{scan_type or 'ALL'}] {len(findings)} findings "
@@ -2754,6 +2753,26 @@ def _row_passes_status(row: dict, status: Optional[str]) -> bool:
     return str(row.get("Finding Status", "")).upper() == status.upper()
 
 
+def _row_passes_filters(row: dict, status: Optional[str], filters: dict[str, Any]) -> bool:
+    """All client-side filters: --status, SCA --violates-policy, and the
+    finding filters for IaC rows (which never reach the Findings API)."""
+    if not _row_passes_status(row, status):
+        return False
+    scan_type = row.get("Scan Type")
+    if scan_type in ("SCA", "SCA Agent") and filters.get("violates_policy"):
+        return row.get("Violates Policy") is True
+    if scan_type == "IAC":
+        sev = row.get("Severity")
+        if filters.get("severity") is not None and sev != filters["severity"]:
+            return False
+        if filters.get("severity_gte") is not None and (sev or 0) < filters["severity_gte"]:
+            return False
+        # IaC findings carry no CWE and no policy result, so they cannot match.
+        if filters.get("cwe") or filters.get("violates_policy"):
+            return False
+    return True
+
+
 def safe_normalize(
     finding: dict[str, Any],
     tracker: FailureTracker,
@@ -2870,9 +2889,11 @@ class PreparedBatch:
     """
 
     def __init__(self, tracker: FailureTracker, status_filter: Optional[str],
-                 dedup: bool, raw_json: bool) -> None:
+                 dedup: bool, raw_json: bool,
+                 filters: Optional[dict[str, Any]] = None) -> None:
         self._tracker = tracker
         self._status_filter = status_filter
+        self._filters = filters or {}
         self._dedup = dedup
         self._raw_json = raw_json
         self._seen: set = set()
@@ -2914,7 +2935,7 @@ class PreparedBatch:
                 self._seen.add(key)
 
             row = safe_normalize(finding, self._tracker)
-            if not _row_passes_status(row, self._status_filter):
+            if not _row_passes_filters(row, self._status_filter, self._filters):
                 self.filtered_out += 1
                 continue
             self.rows.append(row)
@@ -2953,11 +2974,13 @@ class StreamingExporter:
         excel_bom: bool = False,
         raw_cells: bool = False,
         iac_history: bool = False,
+        filters: Optional[dict[str, Any]] = None,
     ) -> None:
         self.csv_path = csv_path
         self.recon_path = recon_path
         self.tracker = tracker
         self.status_filter = status_filter
+        self.filters = filters or {}
         self.dedup = dedup
         self.raw_cells = raw_cells
         # Plain utf-8 by default. utf-8-sig makes Excel happy but prefixes a
@@ -3031,7 +3054,7 @@ class StreamingExporter:
         Safe to call and fill from worker threads.
         """
         return PreparedBatch(self.tracker, self.status_filter, self.dedup,
-                             bool(self.raw_json_path))
+                             bool(self.raw_json_path), self.filters)
 
     def write_batch(self, raw_findings: "list[dict[str, Any]] | PreparedBatch") -> None:
         """Write one application's findings: raw dicts or a PreparedBatch.
@@ -3490,6 +3513,7 @@ def main() -> int:
         excel_bom=args.excel_bom,
         raw_cells=args.raw_cells,
         iac_history=args.iac_all_scans,
+        filters=filters,
     )
 
     try:
@@ -3584,6 +3608,12 @@ def main() -> int:
                 )
 
                 if iac_records:
+                    # Flags that filter IaC rows client-side (IaC is not a Findings API type).
+                    iac_filtered = ", ".join(name for name, on in (
+                        ("--status", args.status), ("--severity", args.severity is not None),
+                        ("--severity-gte", args.severity_gte is not None),
+                        ("--cwe", args.cwe), ("--violates-policy", args.violates_policy),
+                    ) if on)
                     app_by_name: dict[str, dict] = {}
                     app_name_lc: dict[str, str] = {}
                     for app in applications:
@@ -3618,11 +3648,6 @@ def main() -> int:
                             matched_name = asset
 
                         iac_apps += 1
-                        recon_row = rec.get("_recon")
-                        if isinstance(recon_row, dict):
-                            if info.get("guid") and uid_app_key == info["guid"]:
-                                recon_row = {**recon_row, "Application GUID": info["guid"]}
-                            exporter.write_recon([recon_row])
                         batch = []
                         for iac_finding in rec.get("detailed_findings", []):
                             try:
@@ -3635,6 +3660,19 @@ def main() -> int:
                                     f"normalize-iac[{matched_name}]",
                                     f"{type(exc).__name__}: {exc}")
                             iac_count += 1
+                        recon_row = rec.get("_recon")
+                        if isinstance(recon_row, dict):
+                            recon_row = dict(recon_row)
+                            if info.get("guid") and uid_app_key == info["guid"]:
+                                recon_row["Application GUID"] = info["guid"]
+                            if iac_filtered:
+                                kept = sum(1 for r in batch
+                                           if _row_passes_filters(r, args.status, filters))
+                                note = (f"client-side filters ({iac_filtered}): kept "
+                                        f"{kept} of {len(batch)}")
+                                recon_row["Detail"] = "; ".join(
+                                    x for x in (recon_row.get("Detail"), note) if x)
+                            exporter.write_recon([recon_row])
                         exporter.write_batch(batch)
                         findings_retrieved += len(batch)
 
@@ -3689,9 +3727,9 @@ def main() -> int:
     print(f"  Reconciliation: {recon_path} ({exporter.recon_written} request contexts)")
     if raw_path:
         print(f"  Raw JSONL     : {raw_path}")
-    if args.status:
-        print(f"  Client-side status filter '{args.status}' excluded "
-              f"{exporter.rows_filtered_out} rows")
+    if exporter.rows_filtered_out or args.status:
+        print(f"  Client-side filters excluded {exporter.rows_filtered_out} rows "
+              f"(--status; SCA --violates-policy; IaC severity/CWE/policy)")
 
     by_scan_type = exporter.by_scan_type
 
