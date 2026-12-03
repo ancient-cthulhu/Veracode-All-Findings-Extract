@@ -333,10 +333,16 @@ class FailureTracker:
         self.pages_failed = 0
         # Reconciliation rows for work outside any app (e.g. the IaC scan list).
         self.extra_recon: list[dict[str, Any]] = []
+        self.warnings: list[dict[str, str]] = []
 
     def record_recon(self, row: dict[str, Any]) -> None:
         with self._lock:
             self.extra_recon.append(row)
+
+    def record_warning(self, scope: str, detail: str) -> None:
+        """Problems that only degrade deep links; the run stays COMPLETE."""
+        with self._lock:
+            self.warnings.append({"scope": scope, "detail": detail})
 
     def record_failure(self, scope: str, detail: str) -> None:
         with self._lock:
@@ -1272,12 +1278,14 @@ def _link_dynamic(
     base: str, app_guid: str, sandbox_guid: Optional[str], finding_obj: Optional[dict],
 ) -> str:
     if finding_obj:
-        da_id = finding_obj.get("_dynamic_analysis_id")
-        if da_id:
-            return f"{WEB_UI_BASE}/was/#/analysis/{da_id}/scans"
+        # A scan URL matched on the finding's build is more specific than
+        # "the app has a linked Dynamic Analysis".
         dast_url = finding_obj.get("_dast_scan_url")
         if dast_url:
             return f"{base}#{dast_url}"
+        da_id = finding_obj.get("_dynamic_analysis_id")
+        if da_id:
+            return f"{WEB_UI_BASE}/was/#/analysis/{da_id}/scans"
     return f"{base}#AnalyzeAppDynamicList:{_link_suffix(app_guid, sandbox_guid)}"
 
 
@@ -1364,15 +1372,11 @@ def normalize_finding(finding: dict[str, Any]) -> dict[str, Any]:
     original_scan_type = scan_type
     details = finding.get("finding_details") or {}
 
-    # Refine scan-type label for display
+    # Display label. DYNAMIC stays DYNAMIC: the Dynamic Analysis / legacy
+    # lookups only shape the deep link, so a failed lookup cannot relabel.
     if scan_type == "SCA":
         if _sca_is_agent(details):
             scan_type = "SCA Agent"
-    elif scan_type == "DYNAMIC":
-        if finding.get("_dynamic_analysis_id"):
-            scan_type = "Dynamic Analysis"
-        elif finding.get("_dast_scan_url"):
-            scan_type = "DAST"
 
     status_obj = finding.get("finding_status") or {}
     first_found = status_obj.get("first_found_date")
@@ -1720,8 +1724,8 @@ def get_sca_workspaces(
             sleep_time=sleep_time,
         )
     except FetchError as exc:
-        tracker.record_failure("sca-workspaces", str(exc))
-        print(f"    FAILED to fetch SCA workspaces: {exc}")
+        tracker.record_warning("sca-workspaces", str(exc))
+        print(f"    WARNING: could not fetch SCA workspaces (agent links only): {exc}")
         return ws_map
 
     print(f"  Fetched {len(all_ws)} SCA workspaces")
@@ -1751,8 +1755,9 @@ def get_sca_workspaces(
         ws_id = workspace.get("id")
         ws_site = workspace.get("site_id")
         if isinstance(projects, FetchError):
-            tracker.record_failure(f"sca-projects[{ws_id}]", str(projects))
-            print(f"    FAILED to fetch SCA projects for workspace {ws_id}: {projects}")
+            tracker.record_warning(f"sca-projects[{ws_id}]", str(projects))
+            print(f"    WARNING: could not fetch SCA projects for workspace {ws_id} "
+                  f"(agent links only): {projects}")
             continue
 
         for proj in projects:
@@ -1802,8 +1807,8 @@ def get_dynamic_analyses(
             sleep_time=sleep_time,
         )
     except FetchError as exc:
-        tracker.record_failure("dynamic-analyses", str(exc))
-        print(f"    FAILED to fetch Dynamic Analyses: {exc}")
+        tracker.record_warning("dynamic-analyses", str(exc))
+        print(f"    WARNING: could not fetch Dynamic Analyses (links only): {exc}")
         return da_map
 
     def fetch_scans(a_id: str) -> Any:
@@ -1829,7 +1834,7 @@ def get_dynamic_analyses(
     for analysis, scans in zip(with_id, results):
         a_id = analysis.get("analysis_id")
         if isinstance(scans, FetchError):
-            tracker.record_failure(f"dynamic-analysis-scans[{a_id}]", str(scans))
+            tracker.record_warning(f"dynamic-analysis-scans[{a_id}]", str(scans))
             continue
 
         for scan in scans:
@@ -3776,6 +3781,11 @@ def main() -> int:
             print(f"    - {m['scope']}: {m['detail']}")
         if len(tracker.mismatches) > 40:
             print(f"    ... and {len(tracker.mismatches) - 40} more")
+
+    if tracker.warnings:
+        print("\n  WARNINGS (deep links only; rows and counts are unaffected):")
+        for w in tracker.warnings[:20]:
+            print(f"    - {w['scope']}: {w['detail'][:160]}")
 
     if tracker.clean:
         print("\n  RESULT: COMPLETE. Every request family succeeded, every")
