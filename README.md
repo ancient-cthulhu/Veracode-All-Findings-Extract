@@ -76,7 +76,7 @@ After any run, check the reconciliation CSV for rows where Status is `MISMATCH` 
 |Argument           |Default |Description                                          |
 |-------------------|--------|-----------------------------------------------------|
 |`--excel-bom`      |False   |UTF-8 BOM for Excel. Do not use if a script reads the CSV|
-|`--raw-json`       |False   |Also write raw API JSON Lines next to `--output` (large on big tenants)|
+|`--raw-json`       |False   |Also write the API finding records as JSON Lines next to `--output` (large on big tenants; see Output Files)|
 |`--raw-cells`      |False   |Write cells verbatim. By default a text cell starting with `=` `+` `-` `@`, tab or CR gets a leading `'` so spreadsheets do not run it as a formula. Use for machine consumers and vulnerability-management imports|
 |`--dedup`          |False   |Drop duplicate findings: the same issue ID, or the same UID and content (always reported either way; kept duplicates make the run INCOMPLETE)|
 |`--no-annotations` |False   |Skip annotations (Mitigation Comments will be blank) |
@@ -126,7 +126,7 @@ The scan list is the full scan history, so by default only the latest scan per a
 |--------------------------------------------|-----------------------------------------------|
 |`<output>.csv`                              |One row per finding, sorted deterministically so runs can be diffed. Written to a private temp file (`mkstemp`, mode 0600) in the same folder and moved into place atomically, so a failed run never leaves a partial file. If the destination is locked (open in Excel) the move is retried a few times, then the run exits 1 and prints the temp file path|
 |`<output>_reconciliation_<timestamp>.csv`   |Per app/context/scan type and per IaC scan: expected vs retrieved count, Status `OK`/`MISMATCH`/`FAILED`/`NOT_FOUND`/`SKIPPED`. `SKIPPED` = request not sent because it could only be empty (reason in Detail). `NOT_FOUND` = HTTP 404 where findings may exist. `Context=sandboxes` = the app's sandbox list failed, was short, 404, repeated a GUID or had a sandbox without a GUID. `Sandbox GUID` (last column) identifies the sandbox of a `sandbox:<name>` row. Any `MISMATCH`, `FAILED` or `NOT_FOUND` row means that context is incomplete. The run summary counts rows per status|
-|`<output>_raw_<timestamp>.jsonl`            |Only with `--raw-json`, next to `--output`. Full API response per finding|
+|`<output>_raw_<timestamp>.jsonl`            |Only with `--raw-json`, next to `--output`. One line per API finding: the API record plus the script's `_app_*` / `_sandbox_*` keys (including the full app profile). Written before `--status`, `--dedup` and SCA `--violates-policy` filtering, so it can have more lines than the CSV has rows; records rejected as not requested are left out. IaC lines are the normalised CSV rows, not API records|
 
 Text cells starting with `=`, `+`, `-`, `@`, tab or CR are prefixed with `'` (CSV formula injection); numbers are never changed. Pass `--raw-cells` when a program, not a spreadsheet, reads the CSV.
 
@@ -139,20 +139,21 @@ Text cells starting with `=`, `+`, `-`, `@`, tab or CR are prefixed with `'` (CS
 |Custom Severity Name|Label of the numeric Severity: Very High, High, Medium, Low, Very Low, Informational. Not the policy custom severity (the Findings API has no such field)|
 |Severity            |5 to 0, matching the above. IaC: mapped from critical/high/medium/low/negligible/unknown|
 |CVE ID              |SCA and IaC vulnerabilities. SCA can hold non-CVE IDs (e.g. `SRCCLR-SID-…`)|
-|Description         |HTML stripped                                                    |
+|Description         |HTML stripped; block tags (`<p>`, `<br>`, `<li>`...) become spaces|
 |Vulnerability Title |SCA: CVE or flaw name. IaC: finding type                         |
 |CWE ID              |CWE number. IaC: rule ID (e.g. CIS-DI-0001)                      |
-|Flaw Name           |CWE name or category. IaC: finding ID or title                   |
+|Flaw Name           |CWE name, else the category name. IaC: finding ID or title       |
 |First Found Date    |ISO 8601. SCA: may be the CVE publication date. IaC: blank (the API has none)|
-|Filename/Class      |File (STATIC), URL (DYNAMIC), component file name (SCA; blank if none), file and lines (IaC)|
+|Filename/Class      |File (STATIC), URI path (DYNAMIC; the full URL is in Location Detail), component file name (SCA; blank if none), file and lines (IaC)|
 |Finding Status      |OPEN or CLOSED. IaC: always OPEN                                 |
 |Fixed Date / Days to Resolve|Last seen date of a closed, fixed finding (CLOSED with resolution UNRESOLVED or blank). The API has no fix date, so this is the last scan in which the flaw was still present. Blank for mitigated and false-positive closures|
 |Team Name           |All teams the application belongs to, joined with `; `           |
 |Scan Type           |STATIC, DYNAMIC, MANUAL, SCA, SCA Agent, IAC. DYNAMIC covers Dynamic Analysis and legacy DAST (the Veracode Link tells them apart)|
-|CVSS                |Prefers v3                                                       |
-|Resolution Status / Resolution|Platform mitigation state (e.g. APPROVED, FALSE POSITIVE)|
-|Mitigation Comments |Annotation comments. IaC: suggested fix                          |
-|Veracode Link       |Deep link to the finding or scan. Sandbox findings link to the application's module / dynamic / SCA page (the build and Dynamic Analysis links describe policy scans only)|
+|CVSS                |v3 score when the record has one, else v2 (SCA `cve.cvss`); no version column, so check the CVE when it matters|
+|Resolution Status   |Mitigation review state, e.g. NONE, PROPOSED, APPROVED, REJECTED (the spec gives no list)|
+|Resolution          |e.g. UNRESOLVED, MITIGATED, POTENTIAL_FALSE_POSITIVE (the spec gives no list)|
+|Mitigation Comments |Every annotation as `date [action] user: comment`, oldest first, joined with ` \| `; an action without a comment (e.g. an approval) is kept. IaC: suggested fix|
+|Veracode Link       |Deep link to the finding or scan. Sandbox findings link to the application's module / dynamic / SCA page (the build and Dynamic Analysis links describe policy scans only). MANUAL and DYNAMIC fallback links use the app GUID route (not verified against the UI)|
 |IAC File Path / Start Line / End Line|IaC only (blank for other scan types)           |
 |Issue ID            |Veracode finding ID. Only unique per app and context, use Finding UID as a key|
 |Violates Policy     |Fails assigned policy                                            |
@@ -192,6 +193,8 @@ Application GUID | POLICY or Sandbox GUID | Scan Type | Issue ID
 Rows sharing a UID are listed in the run summary. Two different records with one UID make the run INCOMPLETE (counted per app as `uid-collisions[...]`). The same record twice (any scan type, SCA included) is a duplicate: it makes the run INCOMPLETE (`duplicates[...]`) unless `--dedup` drops it (a repeated API page already fails its context). With `--iac-all-scans`, one IaC finding repeated across scans shares a UID by design.
 
 **Columns that are blank by design:** CVE ID (SCA/IaC only), Sandbox Name (sandbox rows only), Fixed Date and Days to Resolve (closed, fixed findings only), CVSS (mostly SCA), Resolution fields (not for IaC).
+
+**Not exported:** grace-period (fix-by) date, `new`, mitigation review status, `count`, SCA EPSS / exploit observed / licenses, policy name and compliance, CVSS version and vector. Most are in the `--raw-json` lines (the grace-period date is not requested).
 
 ## How It Works
 

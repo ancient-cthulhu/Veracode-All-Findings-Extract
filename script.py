@@ -157,7 +157,11 @@ IAC_FINDINGS_URL_TEMPLATE = f"{IAC_API_BASE}/scans/{{scan_id}}/findings"
 IAC_AUTH_TOKEN_PREFIX = "VERACODE-TOKEN vsid="
 IAC_MAX_RECORDS = 5000
 
-# Pre-compiled regexes for the hot-path in strip_html_tags
+# Pre-compiled regexes for the hot-path in strip_html_tags. Block-level tags
+# become a space so sentences, list items and lines do not run together.
+_RE_HTML_BLOCK_TAG = re.compile(
+    r"</?(?:p|br|li|ul|ol|div|tr|td|th|table|h[1-6]|hr|pre|blockquote|dd|dt|dl)\b[^>]*>",
+    re.IGNORECASE)
 _RE_HTML_TAG = re.compile(r"<[^>]+>")
 _RE_WHITESPACE = re.compile(r"\s+")
 
@@ -983,6 +987,7 @@ def strip_html_tags(text: Optional[str]) -> Optional[str]:
         except Exception:
             pass
 
+    text = _RE_HTML_BLOCK_TAG.sub(" ", text)
     text = _RE_HTML_TAG.sub("", text)
     text = html.unescape(text)
     text = _RE_WHITESPACE.sub(" ", text).strip()
@@ -1021,7 +1026,14 @@ def _extract_cwe_name(details: dict[str, Any]) -> Optional[str]:
     cwe = details.get("cwe")
     if isinstance(cwe, dict):
         return cwe.get("name")
-    return details.get("finding_category") or details.get("flaw_name")
+    # finding_category may be an object ({"id", "name"}): never a dict repr.
+    for key in ("finding_category", "flaw_name"):
+        val = details.get(key)
+        if isinstance(val, dict):
+            val = val.get("name")
+        if val:
+            return str(val)
+    return None
 
 
 def _extract_cve_id(details: dict[str, Any]) -> Optional[str]:
@@ -1063,22 +1075,29 @@ def _extract_filename(details: dict[str, Any], scan_type: str) -> Optional[str]:
 
 
 def _extract_mitigation_comments(finding: dict[str, Any]) -> Optional[str]:
-    """Build a pipe-delimited string from annotation comments.
+    """Annotations as ``created [action] user: comment``, oldest first, ' | '-joined.
 
     Requires include_annot=TRUE on the findings request, which this version
-    sends by default. Without it the annotations node is absent and this
-    always returned None.
+    sends by default. An action without a comment (e.g. APPROVED) is kept;
+    parts the record does not have are left out.
     """
     annotations = finding.get("annotations") or []
-    parts: list[str] = []
-    for ann in annotations if isinstance(annotations, list) else []:
+    items: list[tuple[Any, int, str]] = []
+    for idx, ann in enumerate(annotations if isinstance(annotations, list) else []):
         if not isinstance(ann, dict):
             continue
-        comment = ann.get("comment")
-        if comment:
-            action = ann.get("action", "")
-            parts.append(f"[{action}] {comment}" if action else comment)
-    return " | ".join(parts) if parts else None
+        created, action = _s(ann.get("created")), _s(ann.get("action"))
+        user, comment = _s(ann.get("user_name")), _s(ann.get("comment"))
+        head = " ".join(x for x in (created, f"[{action}]" if action else "",
+                                    f"{user}:" if user else "") if x)
+        text = f"{head} {comment}".strip() if comment else head.rstrip(":")
+        if text:
+            when = _parse_when(created) if created else None
+            # Stable order: dated annotations by date, then API order.
+            items.append(((when is None, when or dt.datetime.min.replace(
+                tzinfo=dt.timezone.utc)), idx, text))
+    items.sort(key=lambda t: (t[0], t[1]))
+    return " | ".join(t[2] for t in items) or None
 
 
 # ---------------------------------------------------------------------------
