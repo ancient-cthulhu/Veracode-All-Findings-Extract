@@ -143,7 +143,7 @@ Text cells starting with `=`, `+`, `-`, `@`, tab or CR are prefixed with `'` (CS
 |Vulnerability Title |SCA: CVE or flaw name. IaC: finding type                         |
 |CWE ID              |CWE number. IaC: rule ID (e.g. CIS-DI-0001)                      |
 |Flaw Name           |CWE name, else the category name. IaC: finding ID or title       |
-|First Found Date    |ISO 8601. SCA: may be the CVE publication date. IaC: blank (the API has none)|
+|First Found Date    |ISO 8601 as the API sends it. SCA: may be the CVE publication date. IaC: blank (the API has none). Days to Resolve reads any fraction length, `Z` or an offset the same way on Python 3.9-3.13|
 |Filename/Class      |File (STATIC), URI path (DYNAMIC; the full URL is in Location Detail), component file name (SCA; blank if none), file and lines (IaC)|
 |Finding Status      |OPEN or CLOSED. IaC: always OPEN                                 |
 |Fixed Date / Days to Resolve|Last seen date of a closed, fixed finding (CLOSED with resolution UNRESOLVED or blank). The API has no fix date, so this is the last scan in which the flaw was still present. Blank for mitigated and false-positive closures|

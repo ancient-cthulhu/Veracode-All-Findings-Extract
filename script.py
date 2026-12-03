@@ -1299,13 +1299,43 @@ def _finding_identity(finding: dict[str, Any]) -> tuple[str, str]:
 # Date Helpers
 # ---------------------------------------------------------------------------
 
+_RE_ISO = re.compile(
+    r"(\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?)"
+    r"(?:\.(\d+))?"
+    r"([Zz]|[+-]\d{2}(?::?\d{2})?)?")
+
+
+def _fromiso(text: str) -> dt.datetime:
+    """datetime.fromisoformat that reads the same input on Python 3.9-3.13.
+
+    Before 3.11 fromisoformat takes only 3 or 6 fraction digits and +HH:MM,
+    so the spec's own example (2019-04-12T23:20:50.52Z) failed there. The
+    fraction is padded / cut to 6 digits and Z, +HHMM, +HH become +HH:MM.
+    """
+    m = _RE_ISO.fullmatch(text.strip())
+    if not m:
+        raise ValueError(f"not an ISO 8601 date: {text[:40]!r}")
+    base, frac, tz = m.groups()
+    if frac:
+        base += "." + (frac + "000000")[:6]
+    if tz:
+        if tz in ("Z", "z"):
+            tz = "+00:00"
+        elif len(tz) == 3:
+            tz += ":00"
+        elif ":" not in tz:
+            tz = f"{tz[:3]}:{tz[3:]}"
+        base += tz
+    return dt.datetime.fromisoformat(base)
+
+
 def _days_between(start_iso: Optional[str], end_iso: Optional[str]) -> Optional[int]:
     """Return the number of days between two ISO-8601 date strings, or None."""
     if not start_iso or not end_iso:
         return None
     try:
-        s = dt.datetime.fromisoformat(start_iso.replace("Z", "+00:00"))
-        e = dt.datetime.fromisoformat(end_iso.replace("Z", "+00:00"))
+        s = _fromiso(start_iso)
+        e = _fromiso(end_iso)
         # Mixed offset-aware / naive values cannot be subtracted; treat a
         # missing offset as UTC instead of silently returning None.
         if s.tzinfo is None:
@@ -2761,9 +2791,7 @@ def _parse_when(value: Any) -> Optional[dt.datetime]:
         if _RE_SLASH_DATE.fullmatch(text):
             text = text.replace("/", "-", 2)
         try:
-            s = text.replace("Z", "+00:00")
-            s = re.sub(r"(\.\d{6})\d+", r"\1", s)  # trim nanoseconds
-            d = dt.datetime.fromisoformat(s)
+            d = _fromiso(text)
         except ValueError:
             d = email.utils.parsedate_to_datetime(text)
         return d if d.tzinfo else d.replace(tzinfo=dt.timezone.utc)
