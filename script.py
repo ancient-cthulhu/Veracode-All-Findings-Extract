@@ -12,6 +12,7 @@ import argparse
 import base64
 import csv
 import datetime as dt
+import email.utils
 import functools
 import hashlib
 import html
@@ -1543,7 +1544,8 @@ def normalize_iac_finding(
         "Vulnerability Title": finding_type.title() if finding_type else None,
         "CWE ID": rule_id or None,
         "Flaw Name": finding_id or title,
-        "First Found Date": iac_record.get("scanned_at"),
+        # The IaC API has no first-found date; the scan date is not one.
+        "First Found Date": None,
         "Filename/Class": location or None,
         "Finding Status": "OPEN",
         "Fixed Date": None,
@@ -1565,7 +1567,7 @@ def normalize_iac_finding(
         "IAC End Line": end_line or None,
         "Issue ID": finding_id or None,
         "Violates Policy": None,
-        "Last Seen Date": iac_record.get("scanned_at"),
+        "Last Seen Date": _iac_date(iac_record.get("scanned_at")),
     }
 
 
@@ -2554,40 +2556,87 @@ def _iac_recon_row(
     }
 
 
+_RE_EPOCH = re.compile(r"\d+(\.\d+)?")
+_RE_SLASH_DATE = re.compile(r"\d{4}/\d{2}/\d{2}([ T].*)?")
+
+
 def _parse_when(value: Any) -> Optional[dt.datetime]:
-    """Parse ISO 8601 or epoch (s / ms) into an aware UTC datetime."""
-    if value in (None, ""):
+    """Parse ISO 8601, YYYY/MM/DD, RFC 1123 or epoch (s / ms) into aware UTC.
+
+    Day-first or month-first forms (03-01-2025) are ambiguous: None.
+    """
+    if value in (None, "") or isinstance(value, bool):
         return None
     try:
-        if isinstance(value, (int, float)) or str(value).isdigit():
+        text = str(value).strip()
+        if isinstance(value, (int, float)) or _RE_EPOCH.fullmatch(text):
             n = float(value)
             return dt.datetime.fromtimestamp(n / 1000 if n > 1e11 else n, dt.timezone.utc)
-        s = str(value).strip().replace("Z", "+00:00")
-        s = re.sub(r"(\.\d{6})\d+", r"\1", s)  # trim nanoseconds
-        d = dt.datetime.fromisoformat(s)
+        if _RE_SLASH_DATE.fullmatch(text):
+            text = text.replace("/", "-", 2)
+        try:
+            s = text.replace("Z", "+00:00")
+            s = re.sub(r"(\.\d{6})\d+", r"\1", s)  # trim nanoseconds
+            d = dt.datetime.fromisoformat(s)
+        except ValueError:
+            d = email.utils.parsedate_to_datetime(text)
         return d if d.tzinfo else d.replace(tzinfo=dt.timezone.utc)
-    except (ValueError, OverflowError, OSError):
+    except (ValueError, TypeError, IndexError, OverflowError, OSError):
         return None
 
 
-def latest_iac_scans(scans: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _iac_date(value: Any) -> Any:
+    """IaC scanned_at for the CSV: epoch numbers become ISO 8601 UTC."""
+    if isinstance(value, (int, float)) or _RE_EPOCH.fullmatch(_s(value)):
+        d = _parse_when(value)
+        if d:
+            return d.isoformat().replace("+00:00", "Z")
+    return value
+
+
+def latest_iac_scans(scans: list[dict[str, Any]],
+                     problems: Optional[list[str]] = None) -> list[dict[str, Any]]:
     """Keep only the newest scan per (asset, asset type, scan type).
 
     The scan list is the full scan history. Exporting every record repeated
     each finding once per historical scan, all as OPEN, including findings
-    a later scan had already fixed. The asset is identified by asset_id when
-    present (survives renames), else by its name, case-insensitively.
+    a later scan had already fixed. The asset is its asset_id (survives
+    renames); a record without one joins the asset_id seen with its name,
+    else its name, case-insensitively. Ties go to the highest scan_id. An
+    asset with an unreadable scanned_at keeps all its scans and is reported
+    in *problems*: guessing could keep an old scan.
     Mirrors ``latest_scan_ids`` in Veracode-IaC-Extract.
     """
-    floor = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
-    best: dict[tuple, tuple[dt.datetime, int]] = {}
+    ids_by_name: dict[str, set[str]] = {}
+    for s in scans:
+        if not _blank(s.get("asset_id")):
+            ids_by_name.setdefault(_s(s.get("asset_name")).lower(), set()).add(
+                _s(s.get("asset_id")))
+    groups: dict[tuple, list[int]] = {}
     for idx, s in enumerate(scans):
-        key = (_s(s.get("asset_id") or s.get("asset_name")).lower(),
-               _s(s.get("asset_type")).lower(), _s(s.get("scan_type")).lower())
-        when = _parse_when(s.get("scanned_at")) or floor
-        if key not in best or when > best[key][0]:
-            best[key] = (when, idx)
-    keep = {idx for _, idx in best.values()}
+        name = _s(s.get("asset_name")).lower()
+        named_ids = ids_by_name.get(name, set())
+        if not _blank(s.get("asset_id")):
+            asset = "id:" + _s(s.get("asset_id"))
+        elif len(named_ids) == 1:
+            asset = "id:" + next(iter(named_ids))
+        else:
+            asset = "name:" + name
+        key = (asset, _s(s.get("asset_type")).lower(), _s(s.get("scan_type")).lower())
+        groups.setdefault(key, []).append(idx)
+    keep: set[int] = set()
+    for idxs in groups.values():
+        whens = [_parse_when(scans[i].get("scanned_at")) for i in idxs]
+        if len(idxs) > 1 and None in whens:
+            keep.update(idxs)
+            if problems is not None:
+                bad = [_s(scans[i].get("scanned_at")) for i, w in zip(idxs, whens) if w is None]
+                problems.append(
+                    f"{_s(scans[idxs[0]].get('asset_name'))}: unreadable scanned_at "
+                    f"{bad[:3]}; kept all {len(idxs)} scans")
+            continue
+        keep.add(max(zip(whens, idxs),
+                     key=lambda p: (p[0], _s(scans[p[1]].get("scan_id"))))[1])
     return [s for i, s in enumerate(scans) if i in keep]
 
 
@@ -2685,7 +2734,11 @@ def _fetch_iac_data_live(
         return []
 
     if not all_scans:
-        latest = latest_iac_scans(records)
+        problems: list[str] = []
+        latest = latest_iac_scans(records, problems)
+        for p in problems:
+            tracker.record_failure(f"iac-latest-scan[{p.split(':', 1)[0]}]", p)
+            print(f"  ! cannot tell the latest IaC scan: {p}")
         if len(latest) != len(records):
             print(f"  Keeping the latest scan per asset: {len(records)} -> {len(latest)} "
                   f"scans (pass --iac-all-scans to export the history)")
