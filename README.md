@@ -125,7 +125,7 @@ The scan list is the full scan history, so by default only the latest scan per a
 |File                                        |Contents                                       |
 |--------------------------------------------|-----------------------------------------------|
 |`<output>.csv`                              |One row per finding, sorted deterministically so runs can be diffed. Written to a private temp file (`mkstemp`, mode 0600) in the same folder and moved into place atomically, so a failed run never leaves a partial file. If the destination is locked (open in Excel) the move is retried a few times, then the run exits 1 and prints the temp file path|
-|`<output>_reconciliation_<timestamp>.csv`   |Per app/context/scan type and per IaC scan: expected vs retrieved count, Status `OK`/`MISMATCH`/`FAILED`/`NOT_FOUND`/`SKIPPED`. `SKIPPED` = request not sent because it could only be empty (reason in Detail). `NOT_FOUND` = HTTP 404 where findings may exist. `Context=sandboxes` = the app's sandbox list failed, was short, 404 or had a sandbox without a GUID. Any `MISMATCH`, `FAILED` or `NOT_FOUND` row means that context is incomplete. The run summary counts rows per status|
+|`<output>_reconciliation_<timestamp>.csv`   |Per app/context/scan type and per IaC scan: expected vs retrieved count, Status `OK`/`MISMATCH`/`FAILED`/`NOT_FOUND`/`SKIPPED`. `SKIPPED` = request not sent because it could only be empty (reason in Detail). `NOT_FOUND` = HTTP 404 where findings may exist. `Context=sandboxes` = the app's sandbox list failed, was short, 404, repeated a GUID or had a sandbox without a GUID. `Sandbox GUID` (last column) identifies the sandbox of a `sandbox:<name>` row. Any `MISMATCH`, `FAILED` or `NOT_FOUND` row means that context is incomplete. The run summary counts rows per status|
 |`<output>_raw_<timestamp>.jsonl`            |Only with `--raw-json`, next to `--output`. Full API response per finding|
 
 Text cells starting with `=`, `+`, `-`, `@`, tab or CR are prefixed with `'` (CSV formula injection); numbers are never changed. Pass `--raw-cells` when a program, not a spreadsheet, reads the CSV.
@@ -135,7 +135,7 @@ Text cells starting with `=`, `+`, `-`, `@`, tab or CR are prefixed with `'` (CS
 |Column              |Description                                                      |
 |--------------------|-----------------------------------------------------------------|
 |Application Name / ID|App name and GUID                                               |
-|Sandbox Name        |Blank for policy scans and IaC                                   |
+|Sandbox Name        |Blank for policy scans and IaC. A sandbox with no name: `<unnamed sandbox GUID>`|
 |Custom Severity Name|Label of the numeric Severity: Very High, High, Medium, Low, Very Low, Informational. Not the policy custom severity (the Findings API has no such field)|
 |Severity            |5 to 0, matching the above. IaC: mapped from critical/high/medium/low/negligible/unknown|
 |CVE ID              |SCA and IaC vulnerabilities. SCA can hold non-CVE IDs (e.g. `SRCCLR-SID-…`)|
@@ -152,7 +152,7 @@ Text cells starting with `=`, `+`, `-`, `@`, tab or CR are prefixed with `'` (CS
 |CVSS                |Prefers v3                                                       |
 |Resolution Status / Resolution|Platform mitigation state (e.g. APPROVED, FALSE POSITIVE)|
 |Mitigation Comments |Annotation comments. IaC: suggested fix                          |
-|Veracode Link       |Deep link to the finding or scan. Sandbox findings link to the application's module / SCA page (the build links describe policy scans only)|
+|Veracode Link       |Deep link to the finding or scan. Sandbox findings link to the application's module / dynamic / SCA page (the build and Dynamic Analysis links describe policy scans only)|
 |IAC File Path / Start Line / End Line|IaC only (blank for other scan types)           |
 |Issue ID            |Veracode finding ID. Only unique per app and context, use Finding UID as a key|
 |Violates Policy     |Fails assigned policy                                            |
@@ -180,7 +180,7 @@ Application GUID | POLICY or Sandbox GUID | Scan Type | Issue ID
 ```
 
 - **Application GUID:** Issue ID is only unique within one app.
-- **Context:** the same Issue ID appears in the policy scan and each sandbox. GUID is used, not name, so renaming a sandbox does not change it.
+- **Context:** the same Issue ID appears in the policy scan and each sandbox. GUID is used, not name, so renaming a sandbox does not change it. A recreated sandbox (same name, new GUID, e.g. time-to-live auto-recreate) gives its findings new UIDs.
 - **Scan Type:** raw API value (STATIC, DYNAMIC, MANUAL, SCA), so display labels like "SCA Agent" never affect it.
 - **Issue ID:** Veracode keeps it across rescans, so the UID is stable between exports and safe to upsert on.
 - **SCA:** uses `component ID ~ CVE` instead of the Issue ID, which SCA findings often lack. Without a CVE: the CWE plus a hash of the description. Agent findings add `~agent:` and their component paths (manifests), so an agent and an upload finding of the same library and CVE stay apart. Upload paths are not used because they embed a per-upload file ID; without a component ID the location is used.
@@ -225,6 +225,7 @@ Mostly Veracode behaviour, visible in the extract itself:
 |Cause                                  |Effect on the extract vs the UI                                   |
 |---------------------------------------|------------------------------------------------------------------|
 |Sandboxes                              |Excluded unless `--include-sandbox`; with it, one flaw is one row per context (policy + each sandbox). Sandbox-only apps have no policy rows|
+|Expired sandboxes                      |For up to 7 days after a time-to-live sandbox expires, the expired sandbox and its recreated twin are both listed, so one flaw can appear twice (two UIDs)|
 |Latest policy scan only                |Older builds and promoted-scan history are not exported           |
 |Closed and mitigated findings          |Exported (UI open counts exclude them). Use Finding Status and Resolution Status; whether an approved mitigation comes back OPEN or CLOSED is not documented|
 |Severity 0 (Informational)             |Exported; UI summary tables omit it                               |

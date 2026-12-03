@@ -224,6 +224,8 @@ RECON_FIELDNAMES: list[str] = [
     "Pages Fetched",
     "Status",
     "Detail",
+    # Appended last; blank except for sandbox contexts.
+    "Sandbox GUID",
 ]
 
 VALID_SCAN_TYPES = frozenset({"STATIC", "DYNAMIC", "MANUAL", "SCA", "IAC"})
@@ -1973,6 +1975,7 @@ def _fetch_findings_context(
         "Pages Fetched": 0,
         "Status": "OK",
         "Detail": "",
+        "Sandbox GUID": sandbox_guid or "",
     }
 
     try:
@@ -2175,7 +2178,8 @@ def _get_all_findings_for_app(
             print(f"    Found {len(sbs)} sandbox(es)")
         for sb in sbs:
             sg = _s(sb.get("guid"))
-            contexts.append((sg, sb.get("name") or sg))
+            # A blank Sandbox Name means policy, so an unnamed sandbox gets a label.
+            contexts.append((sg, _s(sb.get("name")) or f"<unnamed sandbox {sg}>"))
 
     for ctx_guid, ctx_name in contexts:
         # (scan_type value, skip?) in request order.
@@ -2231,7 +2235,8 @@ def _enrich_finding(
     if ftype == "STATIC" and build_id and build_id in static_params_by_build:
         finding["_finding_scan_params"] = static_params_by_build[build_id]
 
-    elif ftype == "DYNAMIC":
+    elif ftype == "DYNAMIC" and not finding.get("_sandbox_guid"):
+        # Both lookups describe policy scans; sandbox rows keep the generic link.
         if build_id and build_id in dast_url_by_build:
             finding["_dast_scan_url"] = dast_url_by_build[build_id]
         da_list = da_map.get(app_guid) if app_guid else None
