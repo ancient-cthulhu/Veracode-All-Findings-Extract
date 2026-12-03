@@ -676,12 +676,20 @@ def _has_next(data: dict) -> bool:
 def _record_identity(record: Any) -> Any:
     """Identity used to spot a record served twice during one walk.
 
-    Findings carry ``issue_id`` (unique per scan type within one context);
-    anything else (applications, sandboxes, SCA findings without an
-    issue_id) is identified by a stable hash of the whole record.
+    Findings with ``issue_id`` use it; SCA findings (no issue_id in the spec)
+    use their UID identity; applications and sandboxes their GUID. Anything
+    else is a hash of the whole record. A content hash would miss a record
+    updated between pages and served twice.
     """
-    if isinstance(record, dict) and not _blank(record.get("issue_id")):
-        return ("issue", _s(record.get("scan_type")), _s(record.get("issue_id")))
+    if isinstance(record, dict):
+        if not _blank(record.get("issue_id")):
+            return ("issue", _s(record.get("scan_type")), _s(record.get("issue_id")))
+        if _s(record.get("scan_type")).upper() == "SCA":
+            sid = _sca_identity(record.get("finding_details") or {}, record.get("description"))
+            if sid:
+                return ("sca", sid)
+        if "scan_type" not in record and not _blank(record.get("guid")):
+            return ("guid", _s(record.get("guid")))
     blob = json.dumps(record, sort_keys=True, default=str, ensure_ascii=False)
     return ("hash", hashlib.sha256(blob.encode("utf-8")).hexdigest())
 
@@ -799,9 +807,13 @@ def paginate(
                 raise FetchError(
                     f"{scope} page {page}: repeated page (all {len(ids)} records "
                     f"were already returned by an earlier page)")
-            if repeats or len(set(ids)) != len(ids):
+            # Two SCA records on one page may share an identity (reported later
+            # as a Finding UID collision); paging drift only shows across pages.
+            in_page = sum(n - 1 for i, n in CollCounter(ids).items()
+                          if n > 1 and i[0] != "sca")
+            if repeats or in_page:
                 raise FetchError(
-                    f"{scope} page {page}: {repeats or len(ids) - len(set(ids))} "
+                    f"{scope} page {page}: {repeats or in_page} "
                     f"duplicate record(s) across pages; total_elements="
                     f"{total_elements}, unique so far {len(seen_ids)}")
             seen_ids.update(ids)
@@ -1013,24 +1025,25 @@ def build_finding_identity(
     return f"{prefix}-{digest}", key
 
 
-def _sca_component_path(details: dict[str, Any]) -> Optional[str]:
-    """Flatten SCA component_path, which may be a list of dicts or strings."""
+def _sca_paths(details: dict[str, Any]) -> list[str]:
+    """SCA component_path as a list; the API sends dicts or strings."""
     raw = details.get("component_path")
     if not raw:
-        return None
+        return []
     if isinstance(raw, str):
-        return raw
+        return [raw]
+    paths: list[str] = []
     if isinstance(raw, list):
-        paths = []
         for item in raw:
-            if isinstance(item, dict):
-                p = item.get("path")
-                if p:
-                    paths.append(str(p))
-            elif item:
-                paths.append(str(item))
-        return ", ".join(paths) or None
-    return None
+            p = item.get("path") if isinstance(item, dict) else item
+            if p:
+                paths.append(str(p))
+    return paths
+
+
+def _sca_component_path(details: dict[str, Any]) -> Optional[str]:
+    """Flatten SCA component_path, which may be a list of dicts or strings."""
+    return ", ".join(_sca_paths(details)) or None
 
 
 def extract_location(details: dict[str, Any], scan_type: Optional[str]) -> dict[str, Any]:
@@ -1248,20 +1261,19 @@ def _link_sca(
     base: str, app_guid: str, app_id: Optional[str], app_oid: Optional[str],
     sandbox_guid: Optional[str], finding_obj: Optional[dict], details: Optional[dict],
 ) -> str:
-    if details:
+    if isinstance(details, dict) and _sca_is_agent(details):
         metadata = _sca_metadata(details)
-        if str(metadata.get("sca_scan_mode", "")).upper() == "AGENT":
-            ws = (
-                details.get("workspace_guid") or details.get("workspace_id")
-                or metadata.get("workspace_guid") or metadata.get("workspace_id")
-            )
-            pid = details.get("project_id") or metadata.get("project_id")
-            if finding_obj:
-                ws = ws or finding_obj.get("_sca_workspace_guid") or finding_obj.get("workspace_guid")
-                pid = pid or finding_obj.get("_sca_project_id") or finding_obj.get("project_id")
-            if ws and pid:
-                return f"{SCA_UI_BASE}/workspaces/{ws}/projects/{pid}/issues"
-            return f"{SCA_UI_BASE}/workspaces"
+        ws = (
+            details.get("workspace_guid") or details.get("workspace_id")
+            or metadata.get("workspace_guid") or metadata.get("workspace_id")
+        )
+        pid = details.get("project_id") or metadata.get("project_id")
+        if finding_obj:
+            ws = ws or finding_obj.get("_sca_workspace_guid") or finding_obj.get("workspace_guid")
+            pid = pid or finding_obj.get("_sca_project_id") or finding_obj.get("project_id")
+        if ws and pid:
+            return f"{SCA_UI_BASE}/workspaces/{ws}/projects/{pid}/issues"
+        return f"{SCA_UI_BASE}/workspaces"
 
     # Policy-scan params only; a sandbox finding gets the app-level page.
     scan_params = None if sandbox_guid else (finding_obj or {}).get("_latest_scan_params")
@@ -1280,19 +1292,27 @@ def _sca_metadata(details: Any) -> dict[str, Any]:
     """finding_details.metadata as a dict.
 
     The Findings spec declares ``metadata`` a string while its example shows
-    an object; anything that is not an object is treated as absent.
+    an object; a JSON-object string is decoded, anything else is absent.
     """
     meta = details.get("metadata") if isinstance(details, dict) else None
+    if isinstance(meta, str) and meta.strip().startswith("{"):
+        try:
+            meta = json.loads(meta)
+        except ValueError:
+            meta = None
     return meta if isinstance(meta, dict) else {}
 
 
-def _sca_identity(details: dict[str, Any]) -> Optional[str]:
+def _sca_is_agent(details: Any) -> bool:
+    return _s(_sca_metadata(details).get("sca_scan_mode")).upper() == "AGENT"
+
+
+def _sca_identity(details: dict[str, Any], description: Any = None) -> Optional[str]:
     """Stable identity for an SCA finding, or None without a component_id.
 
-    component_id names the library version and the CVE (or, without one, the
-    CWE) names the vulnerability, so together they survive rescans.
-    component_path is not used: upload-scan paths embed a per-upload file
-    id (``file330108_1682024184933_html/...``) that changes on every scan.
+    component_id names the library version and the CVE (or SRCCLR id) names
+    the vulnerability. Upload paths are not used: they embed a per-upload
+    file id (``file330108_1682024184933_html/...``) that changes every scan.
     """
     comp = _s(details.get("component_id"))
     if not comp:
@@ -1301,7 +1321,16 @@ def _sca_identity(details: dict[str, Any]) -> Optional[str]:
     if not vuln:
         cwe = _s(_extract_cwe_id(details))
         vuln = f"cwe:{cwe}" if cwe else ""
-    return f"sca:{comp}~{vuln}"
+        # No vulnerability id: the description tells two vulnerabilities apart.
+        desc = _s(description)
+        if desc:
+            vuln += "~desc:" + hashlib.sha256(desc.encode("utf-8")).hexdigest()[:12]
+    key = f"sca:{comp}~{vuln}"
+    if _sca_is_agent(details):
+        # Agent findings: distinct from upload findings, and one per manifest path.
+        paths = sorted(_sca_paths(details))
+        key += "~agent" + (":" + ";".join(paths) if paths else "")
+    return key
 
 
 def normalize_finding(finding: dict[str, Any]) -> dict[str, Any]:
@@ -1313,7 +1342,7 @@ def normalize_finding(finding: dict[str, Any]) -> dict[str, Any]:
 
     # Refine scan-type label for display
     if scan_type == "SCA":
-        if _sca_metadata(details).get("sca_scan_mode") == "AGENT":
+        if _sca_is_agent(details):
             scan_type = "SCA Agent"
     elif scan_type == "DYNAMIC":
         if finding.get("_dynamic_analysis_id"):
@@ -1350,7 +1379,8 @@ def normalize_finding(finding: dict[str, Any]) -> dict[str, Any]:
     app_oid = finding.get("_app_oid")
 
     issue_id = finding.get("issue_id")
-    identity = _sca_identity(details) if original_scan_type == "SCA" else None
+    identity = (_sca_identity(details, finding.get("description"))
+                if original_scan_type == "SCA" else None)
     if identity is None:
         identity = (issue_id if not _blank(issue_id)
                     else _content_identity(details, original_scan_type))
@@ -1452,12 +1482,19 @@ def normalize_iac_finding(
     all_paths = (
         ";".join(str(p) for p in raw_path) if isinstance(raw_path, list) else _s(raw_path)
     )
-    iac_identity = "~".join([
+    iac_parts = [
         all_paths, f"{_s(start_line)}-{_s(end_line)}",
         _s(rule_id), _s(finding_id), _s(finding_type).lower(),
-    ])
+    ]
+    # Appended only when present, so other IaC UIDs are unchanged.
+    library = _s(finding.get("library_name"))
+    if library:
+        iac_parts.append(f"pkg:{library}@{_s(finding.get('library_version'))}")
+    resource = _s(finding.get("resource"))
+    if resource:
+        iac_parts.append(f"res:{resource}")
     finding_uid, finding_key = build_finding_identity(
-        app_key or app_guid, CONTEXT_IAC, "IAC", iac_identity,
+        app_key or app_guid, CONTEXT_IAC, "IAC", "~".join(iac_parts),
     )
 
     return {
@@ -2027,7 +2064,7 @@ def _enrich_finding(
             finding["_dynamic_analysis_id"] = da_list[0].get("analysis_id")
 
     elif ftype == "SCA":
-        if _sca_metadata(finding.get("finding_details")).get("sca_scan_mode") == "AGENT":
+        if _sca_is_agent(finding.get("finding_details")):
             mapping = sca_map.get(f"guid:{app_guid}") or sca_map.get(app_name.lower())
             if mapping:
                 finding["_sca_workspace_guid"] = mapping["workspace_guid"]
@@ -2799,6 +2836,7 @@ class StreamingExporter:
         dedup: bool = False,
         excel_bom: bool = False,
         raw_cells: bool = False,
+        iac_history: bool = False,
     ) -> None:
         self.csv_path = csv_path
         self.recon_path = recon_path
@@ -2826,14 +2864,14 @@ class StreamingExporter:
         self.by_scan_type: CollCounter = CollCounter()
         self.recon_written = 0
         self._duplicate_samples: list[tuple] = []
-        # Finding UID collision tracking. For API findings a collision can
-        # only occur inside one application's batch, so a per-batch set is
-        # exact. IaC findings for one asset can span several scan records
-        # (batches), so IaC UIDs are tracked across the whole run. IaC
-        # volume is small enough that this stays cheap.
+        # Finding UID collision tracking. API finding UIDs contain the app
+        # GUID and each app is fetched once (the app list is checked by GUID),
+        # so a per-batch set is exact. IaC findings for one asset can span
+        # several scan records (batches), so IaC UIDs are tracked run-wide.
         self.uid_collisions = 0
         self._uid_collision_samples: list[tuple[str, str]] = []
         self._iac_uids: set[str] = set()
+        self.iac_history = iac_history
         self._lock = threading.Lock()
         self._closed = False
 
@@ -2923,18 +2961,38 @@ class StreamingExporter:
 
             rows = batch.rows
             batch_uids: set[str] = set()
+            distinct = 0
             for row in rows:
                 uid = row.get("Finding UID")
                 if not uid:
                     continue
-                pool = self._iac_uids if row.get("Scan Type") == "IAC" else batch_uids
-                if uid in pool:
+                if uid in batch_uids:
+                    hit, distinct = True, distinct + 1
+                elif row.get("Scan Type") == "IAC" and uid in self._iac_uids:
+                    # The same IaC finding in two scans of an asset is history
+                    # (--iac-all-scans); without it, two records collided.
+                    hit = True
+                    if not self.iac_history:
+                        distinct += 1
+                else:
+                    hit = False
+                if hit:
                     self.uid_collisions += 1
                     if len(self._uid_collision_samples) < 20:
                         self._uid_collision_samples.append(
                             (uid, str(row.get("Finding Key"))))
-                else:
-                    pool.add(uid)
+                    continue
+                batch_uids.add(uid)
+                if row.get("Scan Type") == "IAC":
+                    self._iac_uids.add(uid)
+            # Retained API duplicates were already recorded above.
+            distinct -= batch.retained_dups
+            if distinct > 0:
+                name = batch.app_name or (rows[0].get("Application Name") if rows else None)
+                self.tracker.record_failure(
+                    f"uid-collisions[{name or '?'}]",
+                    f"{distinct} row(s) share a Finding UID with a different record; "
+                    f"a consumer keyed on Finding UID would keep only one of them")
 
             rows.sort(key=_sort_key)
             for row in rows:
@@ -3313,6 +3371,7 @@ def main() -> int:
         dedup=args.dedup,
         excel_bom=args.excel_bom,
         raw_cells=args.raw_cells,
+        iac_history=args.iac_all_scans,
     )
 
     try:
@@ -3496,8 +3555,9 @@ def main() -> int:
     for uid, key in exporter.uid_collision_samples[:5]:
         print(f"    {uid}  {key}")
     if exporter.uid_collisions:
-        print("  Rows sharing a UID describe the same finding: API duplicates")
-        print("  (see above) or one IaC finding repeated across scans of an asset.")
+        print("  Shared UIDs are API duplicates (see above), distinct records the UID")
+        print("  cannot tell apart (run INCOMPLETE), or, with --iac-all-scans, one IaC")
+        print("  finding repeated across scans of an asset (by design).")
     print("=" * 70)
 
     # --- Outputs ---
