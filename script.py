@@ -31,6 +31,7 @@ from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 
 import requests
+from veracode_api_signing.exceptions import VeracodeAPISigningException
 from veracode_api_signing.plugin_requests import RequestsAuthPluginVeracodeHMAC
 
 
@@ -987,7 +988,8 @@ _FILENAME_KEYS: dict[str, tuple[str, ...]] = {
     "STATIC": ("file_name", "file_path"),
     "DYNAMIC": ("path", "URL"),
     "MANUAL": ("location", "module"),
-    "SCA": ("component_filename", "version"),
+    # The version is not a file name; it is in Location Detail.
+    "SCA": ("component_filename",),
 }
 
 
@@ -2196,7 +2198,7 @@ def _process_application(
     session = _thread_session(ca_cert=ca_cert)
     profile = app.get("profile") or {}
     app_guid = app.get("guid")
-    app_name = profile.get("name", "Unknown")
+    app_name = profile.get("name") or "Unknown"
 
     try:
         app_id = app.get("id")
@@ -2926,10 +2928,15 @@ def _sort_key(row: dict[str, Any]) -> tuple:
     """
     def s(v: Any) -> str:
         return "" if v is None else str(v)
+
+    def issue(v: Any) -> tuple:
+        # Numeric issue ids in numeric order (9 before 10), then text ids.
+        text = s(v).strip()
+        return (0, int(text), "") if text.isascii() and text.isdigit() else (1, 0, text)
     # Finding UID is the final tie-breaker. IaC rows share Issue IDs (rule
     # or CVE id), so without it their relative order was not deterministic.
     return (s(row.get("Application Name")), s(row.get("Sandbox Name")),
-            s(row.get("Scan Type")), s(row.get("Issue ID")),
+            s(row.get("Scan Type")), issue(row.get("Issue ID")),
             s(row.get("Finding UID")))
 
 
@@ -3378,6 +3385,17 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 # ---------------------------------------------------------------------------
 
 def main() -> int:
+    try:
+        return _main()
+    except VeracodeAPISigningException as exc:
+        # Raised by the HMAC signer on the first request (no or bad credentials).
+        print(f"\nFATAL: Veracode API credentials: {exc}")
+        print("Set VERACODE_API_ID / VERACODE_API_KEY or ~/.veracode/credentials "
+              "(see README, Prerequisites).\n")
+        return 1
+
+
+def _main() -> int:
     args = _parse_args()
 
     apply_credential_aliases()
@@ -3459,6 +3477,7 @@ def main() -> int:
     sca_map: dict[str, dict[str, str]] = {}
     da_map: dict[str, list[dict[str, Any]]] = {}
     applications: list[dict[str, Any]] = []
+    apps_discovered: Optional[int] = None
 
     session = create_session(ca_cert=args.ca_cert)
     try:
@@ -3516,14 +3535,15 @@ def main() -> int:
                 print("Aborting rather than exporting a partial tenant.\n")
                 return 1
 
+            apps_discovered = len(applications)
             if args.app_name:
                 target_set = {n.strip() for n in args.app_name.split(",")}
                 applications = [
                     a for a in applications
-                    if a.get("profile", {}).get("name", "") in target_set
+                    if (a.get("profile") or {}).get("name", "") in target_set
                 ]
                 print(f"Filtered to {len(applications)} applications matching provided names\n")
-                found = {a.get("profile", {}).get("name", "") for a in applications}
+                found = {(a.get("profile") or {}).get("name", "") for a in applications}
                 missing = target_set - found
                 if missing:
                     print(f"WARNING: Could not find: {', '.join(sorted(missing))}\n")
@@ -3539,7 +3559,7 @@ def main() -> int:
     # --- Filter SCA map to relevant apps (link generation only) ---
     if sca_map and applications:
         app_guids = {a.get("guid") for a in applications if a.get("guid")}
-        app_names_lc = {a.get("profile", {}).get("name", "").lower() for a in applications}
+        app_names_lc = {_s((a.get("profile") or {}).get("name")).lower() for a in applications}
         app_names_lc.discard("")
         orig = len(sca_map)
         sca_map = {
@@ -3613,7 +3633,7 @@ def main() -> int:
 
                     while pending:
                         app, future = pending.popleft()
-                        name = app.get("profile", {}).get("name", "Unknown")
+                        name = (app.get("profile") or {}).get("name", "Unknown")
                         try:
                             findings, rows = future.result()
                             exporter.write_recon(rows)
@@ -3676,7 +3696,7 @@ def main() -> int:
                     app_name_lc: dict[str, str] = {}
                     for app in applications:
                         prof = app.get("profile") or {}
-                        nm = prof.get("name", "Unknown")
+                        nm = prof.get("name") or "Unknown"
                         app_by_name[nm] = {"guid": app.get("guid"), "profile": prof}
                         app_name_lc[nm.lower()] = nm
 
@@ -3794,7 +3814,11 @@ def main() -> int:
     print("\n" + "=" * 70)
     print("  EXPORT SUMMARY")
     print("=" * 70)
-    print(f"  Applications discovered   : {len(applications)}")
+    print(f"  Applications discovered   : "
+          f"{len(applications) if apps_discovered is None else apps_discovered}")
+    if apps_discovered is not None and apps_discovered != len(applications):
+        print(f"  Applications selected     : {len(applications)} "
+              f"(--app-name / --max-apps)")
     print(f"  Applications COMPLETE     : {apps_ok}")
     print(f"  Applications FAILED       : {apps_failed}")
     print(f"  Applications with findings: {apps_with_findings}")
