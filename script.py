@@ -1852,7 +1852,7 @@ def get_sandboxes(
     Paginated. A failed, short or malformed list is recorded as a failure
     and returned as a ``Context=sandboxes`` reconciliation row, so the app is
     counted FAILED rather than looking like it has no sandboxes. A 404 is a
-    NO_SCAN row (no sandboxes), not a failure.
+    NO_SCAN row (no sandboxes), not a failure
     """
     url = SANDBOXES_URL_TEMPLATE.format(app_guid=app_guid)
     scope = f"sandboxes[{app_name}]"
