@@ -1,6 +1,6 @@
 # Recreating the Default Extract in a Veracode Analytics Dashboard
 
-This guide walks through building **one actionable AppSec dashboard** in **Veracode Analytics (Looker)** that matches the data and counts exported by a default `python script.py` run—so your AppSec team can track the same portfolio posture interactively in the UI and export directly when needed.
+This guide walks through building a dashboard in **Veracode Analytics (Looker)** that matches the data and counts exported by a default `python script.py` run—so your AppSec team can track the same portfolio posture interactively in the UI and export directly when needed.
 
 ---
 
