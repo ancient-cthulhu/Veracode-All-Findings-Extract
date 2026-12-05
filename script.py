@@ -160,10 +160,11 @@ IAC_MAX_RECORDS = 5000
 
 # Pre-compiled regexes for the hot-path in strip_html_tags. Block-level tags
 # become a space so sentences, list items and lines do not run together.
+_RE_HTML_COMMENT = re.compile(r"<!--[\s\S]*?-->")
 _RE_HTML_BLOCK_TAG = re.compile(
     r"</?(?:p|br|li|ul|ol|div|tr|td|th|table|h[1-6]|hr|pre|blockquote|dd|dt|dl)\b[^>]*>",
     re.IGNORECASE)
-_RE_HTML_TAG = re.compile(r"<[^>]+>")
+_RE_HTML_TAG = re.compile(r"</?[a-zA-Z][a-zA-Z0-9:-]*(?:\s+[^<>]*)?/?>")
 _RE_WHITESPACE = re.compile(r"\s+")
 
 SEVERITY_LABEL: dict[int, str] = {
@@ -296,9 +297,19 @@ def api_base_for_key_id(api_key_id: Optional[str]) -> str:
     return REGION_API_BASES["g"]
 
 
+def _key_region_tld() -> str:
+    key_id = os.environ.get("VERACODE_API_KEY_ID")
+    if not key_id:
+        try:
+            from veracode_api_signing.credentials import get_credentials
+            key_id = get_credentials()[0]
+        except Exception:  # noqa: BLE001
+            key_id = None
+    base = api_base_for_key_id(key_id)
+    return base.rsplit(".", 1)[-1].lower()
+
+
 def resolve_api_base() -> str:
-    """VERACODE_API_BASE wins; otherwise derive the region from the API ID
-    (environment first, then ~/.veracode/credentials). Never logs the ID."""
     override = os.environ.get("VERACODE_API_BASE", "").strip().rstrip("/")
     if override:
         return override if "://" in override else f"https://{override}"
@@ -307,16 +318,12 @@ def resolve_api_base() -> str:
         try:
             from veracode_api_signing.credentials import get_credentials
             key_id = get_credentials()[0]
-        except Exception:  # noqa: BLE001 - best effort; signing reports the real error later
+        except Exception:  # noqa: BLE001
             key_id = None
     return api_base_for_key_id(key_id)
 
 
-def configure_api_base(api_base: str) -> None:
-    """Rebind every region-dependent URL for *api_base*.
-
-    The UI hosts share the API host's top-level domain (com / eu / us).
-    """
+def configure_api_base(api_base: str, fallback_tld: Optional[str] = None) -> None:
     global BASE_URL, APPLICATIONS_URL, SANDBOXES_URL_TEMPLATE
     global FINDINGS_URL_TEMPLATE, SCA_API_BASE, DYNAMIC_ANALYSES_URL
     global PRINCIPAL_URL, ANALYSIS_CENTER_BASE, WEB_UI_BASE, SCA_UI_BASE
@@ -333,11 +340,15 @@ def configure_api_base(api_base: str) -> None:
     host = BASE_URL.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0]
     tld = host.rsplit(".", 1)[-1].lower()
     if tld not in ("com", "eu", "us"):
-        tld = "com"
+        tld = fallback_tld if fallback_tld in ("com", "eu", "us") else "com"
     ANALYSIS_CENTER_BASE = f"https://analysiscenter.veracode.{tld}/auth/index.jsp"
     WEB_UI_BASE = f"https://web.analysiscenter.veracode.{tld}"
     SCA_UI_BASE = f"https://sca.analysiscenter.veracode.{tld}"
-    IAC_API_BASE = f"https://ui.analysiscenter.veracode.{tld}/container-scan-query/v1"
+    iac_override = os.environ.get("VERACODE_IAC_API_BASE", "").strip().rstrip("/")
+    if iac_override:
+        IAC_API_BASE = iac_override if "://" in iac_override else f"https://{iac_override}"
+    else:
+        IAC_API_BASE = f"https://ui.analysiscenter.veracode.{tld}/container-scan-query/v1"
     IAC_SCANS_URL = f"{IAC_API_BASE}/scans"
     IAC_FINDINGS_URL_TEMPLATE = f"{IAC_API_BASE}/scans/{{scan_id}}/findings"
 
@@ -446,16 +457,15 @@ class ResolvedEnvSession(requests.Session):
         return hit
 
     def merge_environment_settings(self, url, proxies, stream, verify, cert):
-        proxies = {} if proxies is None else proxies
+        proxies = dict(proxies or {})
         if proxies.get("no_proxy") is not None:
-            # A per-request no_proxy changes the bypass decision; not cached.
             env_proxies = requests.utils.get_environ_proxies(url, no_proxy=proxies["no_proxy"])
             bundle = os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE")
         else:
             env_proxies, bundle = self._environment_for(url)
         for k, v in env_proxies.items():
             proxies.setdefault(k, v)
-        if verify is True or verify is None:
+        if (verify is True or verify is None) and self.verify is True:
             verify = bundle or verify
         return super().merge_environment_settings(url, proxies, stream, verify, cert)
 
@@ -573,8 +583,7 @@ class RateLimiter:
                         return  # token acquired, lock released
                     sleep_needed = (1.0 - self._tokens) / self._rps
 
-            # Sleep WITHOUT holding the lock
-            time.sleep(sleep_needed)
+            _STOP.wait(sleep_needed)
 
 
 # ---------------------------------------------------------------------------
@@ -582,23 +591,25 @@ class RateLimiter:
 # ---------------------------------------------------------------------------
 
 def _retry_after_seconds(resp: requests.Response) -> Optional[float]:
-    """Parse the Retry-After header (seconds form or HTTP-date form)."""
     raw = resp.headers.get("Retry-After") or resp.headers.get("retry-after")
     if not raw:
         return None
     try:
-        return max(0.0, float(raw))
+        secs = float(raw)
+        if math.isfinite(secs):
+            return max(0.0, secs)
+        return secs if secs > 0 else None
     except (TypeError, ValueError):
         pass
     try:
-        when = dt.datetime.strptime(raw, "%a, %d %b %Y %H:%M:%S %Z")
-        # utcnow() is deprecated from Python 3.12; use an aware UTC clock and
-        # attach UTC to the parsed value, which %Z leaves naive.
+        when = email.utils.parsedate_to_datetime(raw)
+        if when is None:
+            return None
         now = dt.datetime.now(dt.timezone.utc)
         if when.tzinfo is None:
             when = when.replace(tzinfo=dt.timezone.utc)
         return max(0.0, (when - now).total_seconds())
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, IndexError):
         return None
 
 
@@ -642,7 +653,9 @@ def request_with_retry(
         timeout = (CONNECT_TIMEOUT, timeout)
     kwargs["timeout"] = timeout
 
-    for attempt in range(1, max_attempts + 1):
+    attempt = 0
+    while attempt < max_attempts:
+        attempt += 1
         if rate_limiter:
             rate_limiter.acquire()
         if _STOP.is_set():
@@ -665,9 +678,8 @@ def request_with_retry(
             if resp.status_code in passthrough_statuses:
                 return resp
             if resp.status_code == 401 and auth_refresh and not auth_refreshed:
-                # Credential expired mid-run. Mint a new one and retry this
-                # exact request once before giving up.
                 auth_refreshed = True
+                attempt -= 1
                 try:
                     new_headers = auth_refresh()
                 except Exception as exc:
@@ -709,7 +721,7 @@ def request_with_retry(
         delay += random.uniform(0.0, 0.3 * max(delay, 0.5))  # jitter
         print(f"    RETRY {attempt}/{max_attempts - 1} [{scope}] after {last_detail}; "
               f"sleeping {delay:.1f}s")
-        time.sleep(delay)
+        _STOP.wait(delay)
 
     raise FetchError(f"{scope}: exhausted {max_attempts} attempts. Last error: {last_detail}")
 
@@ -841,6 +853,7 @@ def paginate(
     page = 0
     pages_fetched = 0
     empty_streak = 0
+    prev_advised_more = False
 
     while True:
         req_params = dict(base_params)
@@ -856,8 +869,8 @@ def paginate(
         )
         if resp.status_code == 404:
             if page > 0:
-                # A later page vanishing is not 'no data': the earlier pages
-                # said more existed. Fail the context instead of truncating.
+                if not prev_advised_more:
+                    break
                 raise FetchError(
                     f"{scope} page {page}: HTTP 404 mid-walk after "
                     f"{len(records)} records")
@@ -901,14 +914,13 @@ def paginate(
                 raise FetchError(
                     f"{scope} page {page}: repeated page (all {len(ids)} records "
                     f"were already returned by an earlier page)")
-            # Identical SCA records on one page are reported later as
-            # duplicates (--dedup drops them); paging drift only shows across pages.
             in_page = sum(n - 1 for i, n in CollCounter(ids).items()
                           if n > 1 and i[0] != "sca")
             if repeats or in_page:
+                where = "across pages" if repeats else "within page"
                 raise FetchError(
                     f"{scope} page {page}: {repeats or in_page} "
-                    f"duplicate record(s) across pages; total_elements="
+                    f"duplicate record(s) {where}; total_elements="
                     f"{total_elements}, unique so far {len(seen_ids)}")
             seen_ids.update(ids)
             records.extend(batch)
@@ -930,7 +942,8 @@ def paginate(
         full_unpaged = (not data.get("page") and page_size > 0
                         and len(batch) >= page_size)
 
-        if not (next_link or meta_says_more or count_says_more or full_unpaged):
+        prev_advised_more = next_link or meta_says_more or full_unpaged
+        if not (prev_advised_more or count_says_more):
             break
 
         # An API that advertises more but keeps returning nothing would spin
@@ -961,7 +974,7 @@ def paginate(
             break
 
         if sleep_time > 0:
-            time.sleep(sleep_time)
+            _STOP.wait(sleep_time)
 
     return records, total_elements, pages_fetched
 
@@ -987,6 +1000,7 @@ def strip_html_tags(text: Optional[str]) -> Optional[str]:
         except Exception:
             pass
 
+    text = _RE_HTML_COMMENT.sub(" ", text)
     text = _RE_HTML_BLOCK_TAG.sub(" ", text)
     text = _RE_HTML_TAG.sub("", text)
     text = html.unescape(text)
@@ -1013,13 +1027,27 @@ def _extract_business_unit(app_profile: dict[str, Any]) -> Optional[str]:
 # Finding Field Extractors
 # ---------------------------------------------------------------------------
 
-def _extract_cwe_id(details: dict[str, Any]) -> Optional[int]:
+def _cwe_int(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    if isinstance(value, str):
+        token = value.strip()
+        if token.upper().startswith("CWE-"):
+            token = token[4:].strip()
+        if token.isascii() and token.isdigit():
+            return int(token)
+    return None
+
+
+def _extract_cwe_id(details: Any) -> Optional[int]:
+    if not isinstance(details, dict):
+        return None
     cwe = details.get("cwe")
     if isinstance(cwe, dict):
-        return cwe.get("id")
-    if isinstance(cwe, (int, float)):
-        return int(cwe)
-    return None
+        return _cwe_int(cwe.get("id"))
+    return _cwe_int(cwe)
 
 
 def _extract_cwe_name(details: dict[str, Any]) -> Optional[str]:
@@ -1295,21 +1323,22 @@ def _finding_identity(finding: dict[str, Any]) -> tuple[str, str]:
     return build_finding_identity(*_finding_identity_parts(finding))
 
 
-def _split_agent_collisions(rows: list[dict[str, Any]]) -> None:
-    """Add manifest paths to the UIDs of agent rows that would otherwise collide.
-
-    The spec example returns one agent record listing every manifest, so the
-    UID leaves paths out (adding a manifest keeps it). If the API returns one
-    record per manifest instead, those records share a UID: only then are
-    their paths added, so UIDs stay unique and the run is not INCOMPLETE.
-    """
+def _split_agent_collisions(
+    rows: list[dict[str, Any]],
+    all_agent_paths: Optional[dict[str, set[tuple[str, ...]]]] = None,
+) -> None:
     groups: dict[str, list[dict[str, Any]]] = {}
     for row in rows:
         if row.get("_uid_parts"):
             groups.setdefault(row.get("Finding UID"), []).append(row)
-    for same in groups.values():
-        if len({tuple(r["_agent_paths"]) for r in same}) < 2:
-            continue  # one record, or identical records (duplicates)
+    for uid, same in groups.items():
+        distinct_paths = (
+            all_agent_paths.get(uid)
+            if all_agent_paths is not None and uid in all_agent_paths
+            else {tuple(r["_agent_paths"]) for r in same}
+        )
+        if not distinct_paths or len(distinct_paths) < 2:
+            continue
         for row in same:
             app_key, context, scan_type, identity = row["_uid_parts"]
             row["Finding UID"], row["Finding Key"] = build_finding_identity(
@@ -1357,13 +1386,12 @@ def _days_between(start_iso: Optional[str], end_iso: Optional[str]) -> Optional[
     try:
         s = _fromiso(start_iso)
         e = _fromiso(end_iso)
-        # Mixed offset-aware / naive values cannot be subtracted; treat a
-        # missing offset as UTC instead of silently returning None.
         if s.tzinfo is None:
             s = s.replace(tzinfo=dt.timezone.utc)
         if e.tzinfo is None:
             e = e.replace(tzinfo=dt.timezone.utc)
-        return (e - s).days
+        delta = (e - s).days
+        return delta if delta >= 0 else None
     except (ValueError, TypeError, AttributeError):
         return None
 
@@ -1653,16 +1681,16 @@ def normalize_iac_finding(
     sev_str = str(finding.get("severity", "unknown")).lower()
     sev_level, sev_label = IAC_SEVERITY_MAP.get(sev_str, (0, "Informational"))
 
-    finding_id = finding.get("id", "")
-    finding_type = finding.get("finding_type", "")
-    title = strip_html_tags(finding.get("title", "") or finding.get("description", "IaC Misconfiguration"))
-    description = strip_html_tags(finding.get("description", ""))
-    suggested_fix = strip_html_tags(finding.get("suggested_fix", ""))
-    rule_id = finding.get("rule_id", "")
+    finding_id = _s(finding.get("id"))
+    finding_type = _s(finding.get("finding_type"))
+    title = strip_html_tags(finding.get("title") or finding.get("description") or "IaC Misconfiguration")
+    description = strip_html_tags(finding.get("description") or "")
+    suggested_fix = strip_html_tags(finding.get("suggested_fix") or "")
+    rule_id = _s(finding.get("rule_id"))
     cvss = finding.get("cvss", "")
 
     raw_path = finding.get("filepath", [])
-    file_path = raw_path[0] if isinstance(raw_path, list) and raw_path else (raw_path or "")
+    file_path = _s(raw_path[0]) if isinstance(raw_path, list) and raw_path else _s(raw_path)
     start_line = finding.get("start_line", "")
     end_line = finding.get("end_line", "")
 
@@ -1717,7 +1745,7 @@ def normalize_iac_finding(
         "Application ID": app_guid,
         "Sandbox Name": None,
         "Custom Severity Name": sev_label,
-        "CVE ID": finding_id if finding_type == "vulnerability" else None,
+        "CVE ID": finding_id if finding_type.lower() == "vulnerability" else None,
         "Description": full_desc,
         "Vulnerability Title": finding_type.title() if finding_type else None,
         "CWE ID": rule_id or None,
@@ -1879,15 +1907,15 @@ def get_sandboxes(
 
 
 def _map_in_order(fn: Any, items: list[Any], max_workers: int) -> list[Any]:
-    """``[fn(x) for x in items]``, run on a pool when max_workers > 1.
-
-    Results come back in input order whatever order the calls finish in, so
-    callers merge them exactly as the sequential loop did.
-    """
     if max_workers <= 1 or len(items) <= 1:
         return [fn(x) for x in items]
     with ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as pool:
-        return list(pool.map(fn, items))
+        try:
+            return list(pool.map(fn, items))
+        except KeyboardInterrupt:
+            _STOP.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
 
 
 def get_sca_workspaces(
@@ -2066,6 +2094,43 @@ def get_dynamic_analyses(
 # Findings Fetchers
 # ---------------------------------------------------------------------------
 
+def _is_true(value: Any) -> bool:
+    return value is True or (isinstance(value, str) and value.strip().lower() == "true")
+
+
+def _parse_cwe_filter(raw: Optional[str]) -> list[int]:
+    if not raw:
+        return []
+    out: list[int] = []
+    seen: set[int] = set()
+    for part in raw.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if token.upper().startswith("CWE-"):
+            token = token[4:].strip()
+        if not (token.isascii() and token.isdigit()) or int(token) <= 0:
+            raise ValueError(f"invalid CWE ID: {part.strip()!r}")
+        cid = int(token)
+        if cid not in seen:
+            seen.add(cid)
+            out.append(cid)
+    return out
+
+
+def _filter_cwe_ids(filters: dict[str, Any]) -> list[int]:
+    cwe_ids = filters.get("cwe_ids")
+    if cwe_ids:
+        return list(cwe_ids)
+    raw = filters.get("cwe")
+    if raw is None:
+        return []
+    try:
+        return _parse_cwe_filter(str(raw))
+    except ValueError:
+        return []
+
+
 def _fetch_findings_context(
     session: requests.Session,
     app_guid: str,
@@ -2099,16 +2164,16 @@ def _fetch_findings_context(
         params["context"] = sandbox_guid
     if scan_type:
         params["scan_type"] = scan_type
-    if filters.get("cwe"):
-        params["cwe"] = filters["cwe"]
+    cwe_ids: list[int] = _filter_cwe_ids(filters)
+    client_cwe_filter = len(cwe_ids) > 1
+    if len(cwe_ids) == 1:
+        params["cwe"] = cwe_ids[0]
     for key in ("severity", "severity_gte"):
         if filters.get(key) is not None:
             params[key] = filters[key]
     if filters.get("violates_policy"):
         params["violates_policy"] = "TRUE"
     if include_annotations:
-        # Without this the annotations node is absent and Mitigation Comments
-        # is always blank.
         params["include_annot"] = "TRUE"
 
     # NOTE: 'status' is deliberately NOT sent. It is not a documented Findings
@@ -2238,11 +2303,18 @@ def _fetch_findings_context(
         print(f"    ! FAILED {scope}: {detail}")
 
     if sca_policy_filter:
-        # Only the note here: the rows are dropped with the other client-side
-        # filters, so Retrieved and "Findings retrieved" stay pre-filter.
-        kept = sum(1 for f in findings if f.get("violates_policy") is True)
+        kept = sum(1 for f in findings if _is_true(f.get("violates_policy")))
         note = (f"--violates-policy applied client-side: kept {kept} "
                 f"of {len(findings)}")
+        recon["Detail"] = f"{recon['Detail']}; {note}" if recon["Detail"] else note
+
+    if client_cwe_filter:
+        cwe_set = set(cwe_ids)
+        kept = sum(
+            1 for f in findings
+            if isinstance(f, dict) and _extract_cwe_id(f.get("finding_details")) in cwe_set
+        )
+        note = f"--cwe applied client-side: kept {kept} of {len(findings)}"
         recon["Detail"] = f"{recon['Detail']}; {note}" if recon["Detail"] else note
 
     if findings:
@@ -2485,10 +2557,10 @@ def _process_application(
         # A policy 404 is NO_SCAN only when no published scan of the type is listed.
         published_scan_types = _published_scan_types(app)
 
-        # ---- Single-pass scan-URL parsing ----
         static_params_by_build: dict[int, str] = {}
         dast_url_by_build: dict[int, str] = {}
         latest_scan_params: Optional[str] = None
+        latest_scan_when: Optional[dt.datetime] = None
 
         for scan in app.get("scans") or []:
             if not isinstance(scan, dict):
@@ -2501,8 +2573,12 @@ def _process_application(
                 parsed = _parse_scan_url_params(scan_url)
                 if parsed:
                     static_params_by_build[parsed[0]] = parsed[1]
-                    if latest_scan_params is None:  # first entry is latest
+                    when = _parse_when(scan.get("modified_date"))
+                    if latest_scan_params is None or (
+                        when is not None and (latest_scan_when is None or when > latest_scan_when)
+                    ):
                         latest_scan_params = parsed[1]
+                        latest_scan_when = when
             elif stype == "DYNAMIC" and scan_url.startswith("DynamicParamsView:"):
                 parsed = _parse_scan_url_params(scan_url)
                 if parsed:
@@ -2581,25 +2657,25 @@ def _process_application(
 # IaC Live Fetching (principal token auth)
 # ---------------------------------------------------------------------------
 
-def _get_principal_token(ca_cert: Optional[str] = None) -> str:
-    """Get a session token via an HMAC-signed principal API call.
-
-    Uses this script's own session so the call honours --ca-cert, the
-    resolved region, the request timeout and the retry policy.
-    """
+def _get_principal_token(
+    ca_cert: Optional[str] = None,
+    rate_limiter: Optional[RateLimiter] = None,
+    tracker: Optional[FailureTracker] = None,
+) -> str:
     session = create_session(ca_cert=ca_cert)
     try:
         resp = request_with_retry(
             session, PRINCIPAL_URL, scope="principal",
+            rate_limiter=rate_limiter, tracker=tracker,
             passthrough_statuses=(), timeout=60,
         )
-        principal = resp.json()
+        principal = _json_object(resp, "principal")
     except (FetchError, ValueError) as exc:
         raise RuntimeError(f"Failed to retrieve principal token: {exc}") from exc
     finally:
         session.close()
 
-    if not isinstance(principal, dict) or not principal.get("token"):
+    if not principal.get("token"):
         raise RuntimeError(
             f"Unexpected principal response type: {type(principal).__name__}"
         )
@@ -2607,47 +2683,43 @@ def _get_principal_token(ca_cert: Optional[str] = None) -> str:
 
 
 def _iac_auth_header(token: str) -> dict[str, str]:
-    """Build the Authorization header for IaC/Container Security API calls."""
     return {"Authorization": f"{IAC_AUTH_TOKEN_PREFIX}{token}"}
 
 
 class IacTokenProvider:
-    """Holds the IaC principal token and re-mints it on demand.
 
-    The token was previously fetched once and reused for the whole IaC
-    phase, which begins only after the findings phase. On a large tenant
-    that can be hours later, so expiry is expected rather than exceptional.
-    Refresh is serialised and de-duplicated: concurrent workers hitting 401
-    at the same time trigger exactly one refresh between them.
-    """
-
-    def __init__(self, ca_cert: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        ca_cert: Optional[str] = None,
+        rate_limiter: Optional[RateLimiter] = None,
+        tracker: Optional[FailureTracker] = None,
+    ) -> None:
         self._lock = threading.Lock()
         self._token: Optional[str] = None
         self._ca_cert = ca_cert
+        self._rate_limiter = rate_limiter
+        self._tracker = tracker
         self.refreshes = 0
 
     def get(self) -> str:
         with self._lock:
             if self._token is None:
-                self._token = _get_principal_token(self._ca_cert)
+                self._token = _get_principal_token(
+                    self._ca_cert, self._rate_limiter, self._tracker
+                )
             return self._token
 
     def headers(self) -> dict[str, str]:
         return _iac_auth_header(self.get())
 
     def refresh(self, stale_headers: Optional[dict[str, str]] = None) -> dict[str, str]:
-        """Mint a new token and return replacement headers.
-
-        *stale_headers* are the headers the failed request used. If the
-        current token already differs, another thread refreshed while this
-        one waited, so its token is reused instead of minting again.
-        """
         with self._lock:
             if (stale_headers is not None and self._token is not None
                     and stale_headers != _iac_auth_header(self._token)):
                 return _iac_auth_header(self._token)
-            self._token = _get_principal_token(self._ca_cert)
+            self._token = _get_principal_token(
+                self._ca_cert, self._rate_limiter, self._tracker
+            )
             self.refreshes += 1
             return _iac_auth_header(self._token)
 
@@ -2792,12 +2864,18 @@ def _fetch_iac_scans(
         print(f"  No IaC scans: HTTP 404 on the IaC scan list ({exc})")
         return []
     except FetchError as exc:
-        tracker.record_failure("iac-scans", str(exc))
-        tracker.record_recon(_iac_list_recon("FAILED", str(exc)))
-        print(f"  FAILED to fetch IaC scans: {exc}")
+        detail = str(exc)
+        if "HTTP 401" in detail or "HTTP 403" in detail:
+            detail += (
+                " (Container Security / IaC access required; pass "
+                "--scan-type STATIC,DYNAMIC,MANUAL,SCA to exclude IaC)"
+            )
+        tracker.record_failure("iac-scans", detail)
+        tracker.record_recon(_iac_list_recon("FAILED", detail))
+        print(f"  FAILED to fetch IaC scans: {detail}")
         return []
 
-    if filter_apps:
+    if filter_apps is not None:
         filter_lc = {n.lower() for n in filter_apps}
         all_records = [
             r for r in all_records
@@ -3004,14 +3082,22 @@ def _fetch_iac_data_live(
     depend on thread completion.
     """
     print("  Obtaining principal token via HMAC auth...")
-    tokens = IacTokenProvider(ca_cert=ca_cert)
+    tokens = IacTokenProvider(
+        ca_cert=ca_cert, rate_limiter=rate_limiter, tracker=tracker
+    )
     try:
         tokens.get()
         print("  Principal token obtained (auto-refreshes on 401)\n")
     except RuntimeError as exc:
-        tracker.record_failure("iac-principal-token", str(exc))
-        tracker.record_recon(_iac_list_recon("FAILED", f"IaC token: {exc}"))
-        print(f"  {exc}")
+        detail = str(exc)
+        if "HTTP 401" in detail or "HTTP 403" in detail:
+            detail += (
+                " (Container Security / IaC access required; pass "
+                "--scan-type STATIC,DYNAMIC,MANUAL,SCA to exclude IaC)"
+            )
+        tracker.record_failure("iac-principal-token", detail)
+        tracker.record_recon(_iac_list_recon("FAILED", f"IaC token: {detail}"))
+        print(f"  {detail}")
         return []
 
     session = create_session(ca_cert=ca_cert, use_hmac=False)
@@ -3107,20 +3193,24 @@ def _row_passes_status(row: dict, status: Optional[str]) -> bool:
 
 
 def _row_passes_filters(row: dict, status: Optional[str], filters: dict[str, Any]) -> bool:
-    """All client-side filters: --status, SCA --violates-policy, and the
-    finding filters for IaC rows (which never reach the Findings API)."""
     if not _row_passes_status(row, status):
         return False
     scan_type = row.get("Scan Type")
     if scan_type in ("SCA", "SCA Agent") and filters.get("violates_policy"):
-        return row.get("Violates Policy") is True
+        if not _is_true(row.get("Violates Policy")):
+            return False
+    cwe_ids = _filter_cwe_ids(filters)
+    if cwe_ids:
+        if scan_type == "IAC":
+            return False
+        if _cwe_int(row.get("CWE ID")) not in cwe_ids:
+            return False
     if scan_type == "IAC":
         sev = row.get("Severity")
         if filters.get("severity") is not None and sev != filters["severity"]:
             return False
         if filters.get("severity_gte") is not None and (sev or 0) < filters["severity_gte"]:
             return False
-        # IaC findings carry no CWE and no policy result, so they cannot match.
         if filters.get("cwe") or filters.get("violates_policy"):
             return False
     return True
@@ -3171,38 +3261,30 @@ def safe_normalize(
         return salvage
 
 
-# Characters that make Excel / LibreOffice / Sheets treat a cell as a formula
-# (OWASP CSV injection). Tab and CR are included because some importers
-# strip them and then evaluate what follows.
-_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", chr(13))
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", chr(13), "\n")
 
-# os.replace on Windows fails with PermissionError while the destination is
-# open in Excel (no FILE_SHARE_DELETE). Retry a few times, then give up.
 PUBLISH_ATTEMPTS = 5
 PUBLISH_RETRY_DELAY = 2.0
 
 
 class PublishError(Exception):
-    """Raised when finished temp files could not be moved into place."""
+    pass
 
 
 def _csv_safe(value: Any) -> Any:
-    """Neutralise spreadsheet formula injection in one CSV cell.
-
-    Descriptions, file names, procedures, comments and app names come from
-    scanned code or tenant users, so a cell such as ``=HYPERLINK(...)`` would
-    run when the CSV is opened in a spreadsheet. A string starting with
-    = + - @ tab or CR is prefixed with a single quote. Non-strings (numbers,
-    booleans, None) and strings that are plain numbers ("-1.5") are left
-    unchanged. Disabled with --raw-cells.
-    """
-    if not isinstance(value, str) or not value.startswith(_FORMULA_PREFIXES):
+    if not isinstance(value, str):
         return value
-    try:
-        float(value)
+    stripped = value.lstrip(" \t\r\n")
+    if not value.startswith(_FORMULA_PREFIXES) and not stripped.startswith(("=", "+", "-", "@")):
         return value
-    except ValueError:
-        return "'" + value
+    if value == stripped and not value.startswith("+"):
+        try:
+            num = float(value)
+            if math.isfinite(num):
+                return value
+        except ValueError:
+            pass
+    return "'" + value
 
 
 def _csv_safe_row(row: dict[str, Any], fields: list[str]) -> dict[str, Any]:
@@ -3264,8 +3346,8 @@ class PreparedBatch:
         self._dedup = dedup
         self._raw_json = raw_json
         self._seen: set = set()
-        # Finding UID -> content hash, for records without an issue_id (SCA).
-        self._seen_uid: dict[str, tuple] = {}
+        self._seen_uid: dict[str, set[tuple]] = {}
+        self.agent_paths_by_uid: dict[str, set[tuple[str, ...]]] = {}
         self.rows: list[dict[str, Any]] = []
         self.raw_lines: list[str] = []
         self.retrieved = 0
@@ -3314,18 +3396,20 @@ class PreparedBatch:
 
             row = safe_normalize(finding, self._tracker)
             uid = row.get("Finding UID")
+            if uid and row.get("_uid_parts"):
+                self.agent_paths_by_uid.setdefault(uid, set()).add(
+                    tuple(row.get("_agent_paths") or ())
+                )
             if is_dict and not has_issue and uid:
-                # No issue_id: the same record twice has the same UID and the
-                # same API fields. Same UID, other content is a collision,
-                # never dropped (reported by write_batch).
                 digest = _record_hash({k: v for k, v in finding.items()
                                        if not str(k).startswith("_")})
-                if self._seen_uid.get(uid) == digest:
+                seen_digests = self._seen_uid.setdefault(uid, set())
+                if digest in seen_digests:
                     if self._drop_duplicate((finding.get("_app_guid"),
                                              finding.get("_sandbox_guid"), uid)):
                         continue
                     is_dup = True
-                self._seen_uid.setdefault(uid, digest)
+                seen_digests.add(digest)
             if not _row_passes_filters(row, self._status_filter, self._filters):
                 self.filtered_out += 1
                 continue
@@ -3426,21 +3510,31 @@ class StreamingExporter:
         return tmp, fh
 
     def __enter__(self) -> "StreamingExporter":
-        self._csv_tmp, self._csv_fh = self._open_temp(self.csv_path, self._encoding, "")
-        self._csv_writer = csv.DictWriter(
-            self._csv_fh, fieldnames=CSV_FIELDNAMES, extrasaction="ignore")
-        self._csv_writer.writeheader()
-
-        # Recon rows carry names and error text; never fail on an odd character.
-        self._recon_tmp, self._recon_fh = self._open_temp(
-            self.recon_path, self._encoding, "", errors="backslashreplace")
-        self._recon_writer = csv.DictWriter(
-            self._recon_fh, fieldnames=RECON_FIELDNAMES, extrasaction="ignore")
-        self._recon_writer.writeheader()
-
+        self._csv_fh = None
+        self._recon_fh = None
         self._raw_fh = None
-        if self.raw_json_path:
-            self._raw_tmp, self._raw_fh = self._open_temp(self.raw_json_path, "utf-8", None)
+        try:
+            self._csv_tmp, self._csv_fh = self._open_temp(self.csv_path, self._encoding, "")
+            self._csv_writer = csv.DictWriter(
+                self._csv_fh, fieldnames=CSV_FIELDNAMES, extrasaction="ignore")
+            self._csv_writer.writeheader()
+
+            self._recon_tmp, self._recon_fh = self._open_temp(
+                self.recon_path, self._encoding, "", errors="backslashreplace")
+            self._recon_writer = csv.DictWriter(
+                self._recon_fh, fieldnames=RECON_FIELDNAMES, extrasaction="ignore")
+            self._recon_writer.writeheader()
+
+            if self.raw_json_path:
+                self._raw_tmp, self._raw_fh = self._open_temp(self.raw_json_path, "utf-8", None)
+        except Exception:
+            for fh in (self._csv_fh, self._recon_fh, self._raw_fh):
+                if fh:
+                    try:
+                        fh.close()
+                    except OSError:
+                        pass
+            raise
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -3506,7 +3600,7 @@ class StreamingExporter:
 
             batch_uids: set[str] = set()
             distinct = 0
-            _split_agent_collisions(rows)
+            _split_agent_collisions(rows, batch.agent_paths_by_uid)
             for row in rows:
                 uid = row.get("Finding UID")
                 if not uid:
@@ -3629,7 +3723,7 @@ class StreamingExporter:
                     raise
                 print(f"  {final} is locked (open in Excel?); retrying "
                       f"{attempt}/{PUBLISH_ATTEMPTS - 1} in {PUBLISH_RETRY_DELAY:.0f}s")
-                time.sleep(PUBLISH_RETRY_DELAY)
+                _STOP.wait(PUBLISH_RETRY_DELAY)
 
     def close(self, publish: bool = True) -> None:
         """Flush, fsync and atomically move temp files into place.
@@ -3766,20 +3860,32 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     p.add_argument("--ignore-failures", action="store_true", default=False,
                    help="Exit 0 even when requests failed. Not recommended.")
     args = p.parse_args(argv)
-    # Reject values that would otherwise fail deep in the run: a page size
-    # above the Findings API maximum, a zero pool, or a zero rate (which
-    # divides by zero in the rate limiter).
     if not 1 <= args.page_size <= MAX_PAGE_SIZE:
         p.error(f"--page-size must be between 1 and {MAX_PAGE_SIZE}")
     if args.max_workers < 1:
         p.error("--max-workers must be at least 1")
     if not math.isfinite(args.rate_limit) or args.rate_limit <= 0:
         p.error("--rate-limit must be a number greater than 0")
-    # 0 used to mean "all apps" (falsy) and -1 silently dropped the last app.
     if args.max_apps is not None and args.max_apps < 1:
         p.error("--max-apps must be at least 1")
     if args.max_attempts < 1:
         p.error("--max-attempts must be at least 1")
+    if args.app_name and args.app_guid:
+        p.error("--app-name and --app-guid cannot be used together")
+    if args.app_name is not None and not [n.strip() for n in args.app_name.split(",") if n.strip()]:
+        p.error("--app-name must contain at least one application name")
+    if args.severity is not None and args.severity_gte is not None:
+        p.error("--severity and --severity-gte cannot be used together")
+    if args.cwe is not None:
+        try:
+            cwe_ids = _parse_cwe_filter(args.cwe)
+        except ValueError as exc:
+            p.error(f"--cwe {exc}; expected numeric CWE ID(s), e.g. 79 or 79,89")
+        if not cwe_ids:
+            p.error("--cwe must contain at least one numeric CWE ID")
+        args.cwe_ids = cwe_ids
+    else:
+        args.cwe_ids = []
     return args
 
 
@@ -3799,6 +3905,10 @@ def main() -> int:
             pass
     try:
         return _main()
+    except KeyboardInterrupt:
+        _STOP.set()
+        print("\n\n  INTERRUPTED by user.")
+        return 130
     except VeracodeAPISigningException as exc:
         # Raised by the HMAC signer on the first request (no or bad credentials).
         print(f"\nFATAL: Veracode API credentials: {exc}")
@@ -3834,7 +3944,7 @@ def _main() -> int:
         return 2
 
     apply_credential_aliases()
-    configure_api_base(resolve_api_base())
+    configure_api_base(resolve_api_base(), fallback_tld=_key_region_tld())
 
     global DEFAULT_MAX_ATTEMPTS  # noqa: PLW0603
     DEFAULT_MAX_ATTEMPTS = args.max_attempts  # validated >= 1 by _parse_args
@@ -3855,12 +3965,12 @@ def _main() -> int:
         filters["severity"] = args.severity
     if args.severity_gte is not None:
         filters["severity_gte"] = args.severity_gte
-    if args.cwe:
-        filters["cwe"] = args.cwe
+    if args.cwe_ids:
+        filters["cwe"] = ",".join(str(c) for c in args.cwe_ids)
+        filters["cwe_ids"] = args.cwe_ids
     if args.violates_policy:
         filters["violates_policy"] = True
 
-    # --- Scan-type routing ---
     requested_types = _parse_requested_scan_types(args.scan_type)
     if requested_types:
         unknown = set(requested_types) - VALID_SCAN_TYPES
@@ -3871,9 +3981,11 @@ def _main() -> int:
 
     fetch_api_findings = not requested_types or bool(set(requested_types) & API_SCAN_TYPES)
     fetch_iac = not requested_types or "IAC" in requested_types
-    # IaC rows have no CWE and no policy result, so these filters drop all of them.
     iac_excluded_by = ", ".join(name for name, on in (
-        ("--cwe", args.cwe), ("--violates-policy", args.violates_policy)) if on)
+        ("--cwe", bool(args.cwe_ids)),
+        ("--violates-policy", args.violates_policy),
+        ("--status CLOSED", args.status == "CLOSED"),
+    ) if on)
     if fetch_iac and iac_excluded_by:
         fetch_iac = False
     else:
@@ -3987,15 +4099,16 @@ def _main() -> int:
 
             apps_discovered = len(applications)
             if args.app_name:
-                target_set = {n.strip() for n in args.app_name.split(",")}
+                target_names = [n.strip() for n in args.app_name.split(",") if n.strip()]
+                target_lc = {n.lower(): n for n in target_names}
                 applications = [
                     a for a in applications
-                    if (a.get("profile") or {}).get("name", "") in target_set
+                    if _s((a.get("profile") or {}).get("name")).lower() in target_lc
                 ]
                 print(f"Filtered to {len(applications)} applications matching provided names\n")
-                found = {(a.get("profile") or {}).get("name", "") for a in applications}
-                missing = target_set - found
-                if missing:
+                found_lc = {_s((a.get("profile") or {}).get("name")).lower() for a in applications}
+                missing = [orig for lc, orig in target_lc.items() if lc not in found_lc]
+                if missing and fetch_api_findings:
                     print(f"WARNING: Could not find: {', '.join(sorted(missing))}\n")
                     tracker.record_failure(
                         "app-name-filter", f"not found: {', '.join(sorted(missing))}"
@@ -4089,7 +4202,7 @@ def _main() -> int:
                                 findings, rows = future.result()
                                 exporter.write_recon(rows)
                                 findings_retrieved += len(findings)
-                                if findings:
+                                if getattr(findings, "rows", findings):
                                     apps_with_findings += 1
                                 batch_problem = exporter.write_batch(findings)
                                 if batch_problem or any(
@@ -4126,12 +4239,15 @@ def _main() -> int:
                 if args.app_name:
                     iac_filter_set = {n.strip() for n in args.app_name.split(",") if n.strip()}
                 elif args.app_guid:
-                    # A single-app run must not export every IaC asset in
-                    # the tenant; match IaC assets to the resolved app name.
                     iac_filter_set = {
                         (a.get("profile") or {}).get("name", "")
                         for a in applications
                     } - {""} or {args.app_guid}
+                elif args.max_apps is not None:
+                    iac_filter_set = {
+                        (a.get("profile") or {}).get("name", "")
+                        for a in applications
+                    } - {""}
 
                 iac_records = _fetch_iac_data_live(
                     rate_limiter=rate_limiter,
@@ -4143,6 +4259,18 @@ def _main() -> int:
                 )
 
                 if iac_records:
+                    if args.app_name and not fetch_api_findings:
+                        req_names = [n.strip() for n in args.app_name.split(",") if n.strip()]
+                        found_names = (
+                            {_s((a.get("profile") or {}).get("name")).lower() for a in applications}
+                            | {_s(r.get("asset_name")).lower() for r in iac_records}
+                        )
+                        missing_iac = [n for n in req_names if n.lower() not in found_names]
+                        if missing_iac:
+                            print(f"WARNING: Could not find: {', '.join(sorted(missing_iac))}\n")
+                            tracker.record_failure(
+                                "app-name-filter", f"not found: {', '.join(sorted(missing_iac))}"
+                            )
                     # Flags that filter IaC rows client-side (IaC is not a Findings API type).
                     iac_filtered = ", ".join(name for name, on in (
                         ("--status", args.status), ("--severity", args.severity is not None),
@@ -4176,11 +4304,10 @@ def _main() -> int:
                             if info:
                                 matched_name = info["profile"].get("name") or asset
                             else:
-                                sid = rec.get("scan_id", asset)
                                 unmatched.append(asset)
-                                info = {"guid": str(sid),
+                                info = {"guid": None,
                                         "profile": {"name": asset,
-                                                    "business_unit": {"name": "Unknown"},
+                                                    "business_unit": {"name": "Not Specified"},
                                                     "teams": []}}
                                 matched_name = asset
 
@@ -4191,11 +4318,11 @@ def _main() -> int:
                                     batch.append(normalize_iac_finding(
                                         iac_finding, rec, matched_name,
                                         info["guid"], info["profile"]))
+                                    iac_count += 1
                                 except Exception as exc:
                                     tracker.record_failure(
                                         f"normalize-iac[{matched_name}]",
                                         f"{type(exc).__name__}: {exc}")
-                                iac_count += 1
                             recon_row = rec.get("_recon")
                             if isinstance(recon_row, dict):
                                 recon_row = dict(recon_row)
@@ -4225,10 +4352,21 @@ def _main() -> int:
                         print(f"  {len(unmatched)} IaC asset(s) had no matching "
                               f"application profile and used placeholders")
                 else:
+                    if args.app_name and not fetch_api_findings:
+                        req_names = [n.strip() for n in args.app_name.split(",") if n.strip()]
+                        found_names = {
+                            _s((a.get("profile") or {}).get("name")).lower() for a in applications
+                        }
+                        missing_iac = [n for n in req_names if n.lower() not in found_names]
+                        if missing_iac:
+                            print(f"WARNING: Could not find: {', '.join(sorted(missing_iac))}\n")
+                            tracker.record_failure(
+                                "app-name-filter", f"not found: {', '.join(sorted(missing_iac))}"
+                            )
                     print("  No IaC scan data found.\n")
             elif iac_excluded_by:
                 detail = (f"IaC not fetched: {iac_excluded_by} excludes every IaC row "
-                          "(IaC findings have no CWE and no policy result)")
+                          "(IaC findings are always OPEN with no CWE or policy result)")
                 print(f"\n  {detail}\n")
                 tracker.record_recon(_iac_list_recon("SKIPPED", detail))
 
@@ -4275,9 +4413,9 @@ def _main() -> int:
     print(f"  Reconciliation: {recon_path} ({exporter.recon_written} request contexts)")
     if raw_path:
         print(f"  Raw JSONL     : {raw_path}")
-    if exporter.rows_filtered_out or args.status:
+    if exporter.rows_filtered_out or args.status or len(args.cwe_ids) > 1:
         print(f"  Client-side filters excluded {exporter.rows_filtered_out} rows "
-              f"(--status; SCA --violates-policy; IaC severity/CWE/policy)")
+              f"(--status; multi --cwe; SCA --violates-policy; IaC severity/CWE/policy)")
 
     by_scan_type = exporter.by_scan_type
 

@@ -15,9 +15,12 @@ Exports Veracode findings for all scan types (SAST, DAST, SCA and SCA Agent, Man
 
 ## Prerequisites
 
+**Python:** 3.9 or newer.
+
 **Credentials** (one of):
 - API Service Account with **Results API** role. Team-scoped: it sees its teams' apps only, unless the account also has **No Team Restrictions**
 - User Account with **Reviewer** or **Security Lead** role (Reviewer: assigned teams only)
+- **Container Security / IaC (included by default):** requires Container Security access and outbound HTTPS to `ui.analysiscenter.veracode.<tld>` (internal UI API authenticated via `/api/authn/v2/principal`). If your tenant does not use Container Security or your API account lacks access, pass `--scan-type STATIC,DYNAMIC,MANUAL,SCA` or the run will fail on IaC with HTTP 401/403 (exit 1)
 
 ```ini
 # Mac/Linux: ~/.veracode/credentials   Windows: C:\Users\<username>\.veracode\credentials
@@ -28,13 +31,13 @@ veracode_api_key_secret = YOUR_API_KEY_SECRET
 
 Or set environment variables `VERACODE_API_ID` and `VERACODE_API_KEY` (the older `VERACODE_API_KEY_ID` / `VERACODE_API_KEY_SECRET` names also work).
 
-**Region:** detected from the API ID (US `api.veracode.com`, EU `api.veracode.eu`, FedRAMP `api.veracode.us`). Override with `VERACODE_API_BASE`.
+**Region:** detected from the API ID (US `api.veracode.com`, EU `api.veracode.eu`, FedRAMP `api.veracode.us`). Override with `VERACODE_API_BASE` (and `VERACODE_IAC_API_BASE` if routing IaC traffic through a custom proxy).
 
 **Python packages:**
 ```bash
 pip install --no-deps -r requirements.txt
 ```
-`requirements.txt` lists every package the script imports, with minimum versions. `--no-deps` stops `veracode-api-signing` from pulling in `httpie` (and its dependencies), which the script never imports.
+`requirements.txt` lists every package the script imports, with minimum versions. `--no-deps` stops `veracode-api-signing` from pulling in `httpie` (and its dependencies), which the script never imports. If a future package release adds a transitive dependency, run `pip install -r requirements.txt` instead.
 
 ## Quick Start
 
@@ -59,16 +62,16 @@ After any run, check the reconciliation CSV for rows where Status is `MISMATCH`,
 |Argument           |Default |Description                                          |
 |-------------------|--------|-----------------------------------------------------|
 |`--output`         |`veracode_findings_api.csv`|Output CSV filename               |
-|`--app-name`       |None    |Comma-separated app names (exact match)              |
-|`--app-guid`       |None    |Single application GUID (IaC limited to that app)    |
+|`--app-name`       |None    |Comma-separated app names (case-insensitive exact match; mutually exclusive with `--app-guid`; use `--app-guid` if an app name contains a comma)|
+|`--app-guid`       |None    |Single application GUID (IaC limited to that app; mutually exclusive with `--app-name`)|
 |`--scan-type`      |All     |STATIC, DYNAMIC, MANUAL, SCA, IAC (comma-separated)  |
-|`--severity`       |None    |Exact severity (0-5). IaC: applied to the mapped severity |
-|`--severity-gte`   |None    |Minimum severity (0-5). IaC: applied to the mapped severity|
-|`--cwe`            |None    |CWE ID(s), comma-separated. Excludes IaC rows (no CWE; IaC is not fetched)|
-|`--status`         |None    |OPEN or CLOSED (applied client-side)                 |
+|`--severity`       |None    |Exact severity (0-5; mutually exclusive with `--severity-gte`). IaC: applied to the mapped severity |
+|`--severity-gte`   |None    |Minimum severity (0-5; mutually exclusive with `--severity`). IaC: applied to the mapped severity|
+|`--cwe`            |None    |Numeric CWE ID(s), comma-separated (optional `CWE-` prefix accepted). Single CWE is sent server-side; multiple CWEs are filtered client-side. Excludes IaC rows (IaC is not fetched)|
+|`--status`         |None    |OPEN or CLOSED (applied client-side; `CLOSED` skips IaC since IaC findings are always OPEN)|
 |`--violates-policy`|False   |Only findings that fail policy (SCA: filtered client-side, the parameter is not valid for SCA). Excludes IaC rows (no policy result; IaC is not fetched)|
 |`--include-sandbox`|False   |Include sandbox findings                             |
-|`--max-apps`       |None    |Limit apps processed (testing). Must be 1 or more    |
+|`--max-apps`       |None    |Limit apps processed (testing; also scopes IaC to those apps). Must be 1 or more|
 |`--iac-all-scans`  |False   |IaC: export every historical scan per asset (default: latest scan only)|
 
 ### Output
@@ -77,8 +80,8 @@ After any run, check the reconciliation CSV for rows where Status is `MISMATCH`,
 |-------------------|--------|-----------------------------------------------------|
 |`--excel-bom`      |False   |UTF-8 BOM for Excel. Do not use if a script reads the CSV|
 |`--raw-json`       |False   |Also write the API finding records as JSON Lines next to `--output` (large on big tenants; see Output Files)|
-|`--raw-cells`      |False   |Write cells verbatim. By default a text cell starting with `=` `+` `-` `@`, tab or CR gets a leading `'` so spreadsheets do not run it as a formula. Use for machine consumers and vulnerability-management imports|
-|`--dedup`          |False   |Drop duplicate findings: the same issue ID, or the same UID and content (always reported either way; kept duplicates make the run INCOMPLETE)|
+|`--raw-cells`      |False   |Write cells verbatim. By default a text cell starting with `=` `+` `-` `@` (or whitespace followed by one), tab, CR or LF gets a leading `'` so spreadsheets do not run it as a formula. **Required for machine consumers / BI / VM imports** (without it, scoped npm packages like `@angular/core` become `'@angular/core`)|
+|`--dedup`          |False   |Drop duplicate findings that reach the export batch (e.g. identical same-page SCA records; cross-page paging duplicates already fail their context during pagination). Always reported either way; kept duplicates make the run INCOMPLETE|
 |`--no-annotations` |False   |Skip annotations (Mitigation Comments will be blank) |
 
 ### Performance and Reliability
@@ -116,7 +119,7 @@ Use the exit code to gate pipelines. Auth failures (401/403) are fatal, never re
 
 ## IaC (Container Security)
 
-Fetched on every run unless excluded with `--scan-type`. No browser cookies needed: the script exchanges your HMAC credentials for a short-lived token (`/api/authn/v2/principal`) and refreshes it automatically if it expires mid-run. IaC assets are matched to applications by name (case-insensitive). Unmatched assets are still exported under a placeholder app entry.
+Fetched on every run unless excluded with `--scan-type` (or `--cwe`, `--violates-policy`, `--status CLOSED`). No browser cookies needed: the script exchanges your HMAC credentials for a short-lived token (`/api/authn/v2/principal`) and refreshes it automatically if it expires mid-run. Note that the IaC endpoint (`ui.analysiscenter.veracode.<tld>/container-scan-query/v1`) is an internal UI API rather than a versioned public REST API; allowlist that host in egress firewalls (or set `VERACODE_IAC_API_BASE`). IaC assets are matched to applications by name (case-insensitive). Unmatched assets are still exported with `Application Name` = asset name and blank `Application ID` / `Business Unit`.
 
 The scan list is the full scan history, so by default only the latest scan per asset (asset ID, or name when a record has no ID, asset type, scan type, by `scanned_at`; ties go to the highest scan ID, numeric IDs compared as numbers) is exported; older scans would repeat every finding as OPEN. If an asset has a `scanned_at` the script cannot read, all its scans are exported and the run is INCOMPLETE (it never guesses). `--iac-all-scans` keeps the history. Each IaC scan gets a reconciliation row (`Context` = `iac-scan:<scan id>`, expected = `pagination.total_elements` when the API reports it); a failed scan list gets an `iac-scans` row, and a 404 scan list an `iac-scans` `NO_SCAN` row (read as no IaC scans, not a failure). `--severity`/`--severity-gte` apply to IaC rows (filtered rows are noted in the IaC row's Detail). `--cwe`/`--violates-policy` exclude every IaC row, so IaC is not fetched with them (an `iac-scans` `SKIPPED` row says so). IaC rows are ordered by asset name and scan ID.
 
@@ -219,9 +222,11 @@ Veracode's guidance is under 250 requests/min. Default `--rate-limit 3.5` is 210
 - MISMATCH or FAILED in reconciliation: `--max-workers 3 --rate-limit 2`
 - Slow run: the rate limit is the bottleneck, raising it past ~4/s makes it slower
 - Fewer calls: `--combine-scan-types`. Veracode documents only single scan types, so a partially honoured combined value could silently drop a scan type. Verify counts first
-- Proxy and CA settings (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, Windows proxy settings) are read once per host per session instead of on every request, with the same precedence as `requests` (an env CA bundle still overrides `--ca-cert`). `~/.netrc` is not used
+- Proxy and CA settings (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, Windows proxy settings) are read once per host per session instead of on every request. An explicit `--ca-cert` takes precedence over `REQUESTS_CA_BUNDLE` / `CURL_CA_BUNDLE`. `~/.netrc` is not used
 
 ## Why counts differ from the UI
+
+See [DASHBOARD_RECREATION.md](DASHBOARD_RECREATION.md) for a step-by-step guide to building an AppSec Veracode Analytics (Looker) dashboard that mirrors the default `script.py` extract.
 
 Mostly Veracode behaviour, visible in the extract itself:
 
