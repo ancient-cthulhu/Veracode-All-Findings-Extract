@@ -182,7 +182,7 @@ Text cells starting with `=`, `+`, `-`, `@`, tab or CR are prefixed with `'` (CS
 ```
 Application GUID | POLICY or Sandbox GUID | Scan Type | Issue ID
 ```
-
+ 
 - **Application GUID:** Issue ID is only unique within one app.
 - **Context:** the same Issue ID appears in the policy scan and each sandbox. GUID is used, not name, so renaming a sandbox does not change it. A recreated sandbox (same name, new GUID, e.g. time-to-live auto-recreate) gives its findings new UIDs.
 - **Scan Type:** raw API value (STATIC, DYNAMIC, MANUAL, SCA), so display labels like "SCA Agent" never affect it.
