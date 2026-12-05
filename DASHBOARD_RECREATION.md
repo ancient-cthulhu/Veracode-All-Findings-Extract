@@ -141,3 +141,4 @@ If the **Total Policy Findings** KPI card differs from your default `script.py` 
 7. **Custom Severity & Grace Periods:** CSV `Custom Severity Name` is the standard numeric severity label (not Policy Custom Severity overrides), and `Violates Policy` is boolean without Looker's `Conditional Pass` grace-period state.
 8. **Unlinked SCA Agent projects:** Unlinked SCA repos appear in the **SCA Agent-Based Scans & Issues** Explore (filter `Most Recent Scan (Yes/No) = Yes`; check `Projects Linked to Application Profiles Count`), but `script.py` only exports projects linked to an application profile.
 9. **Team scoping:** Confirm the Looker user and the API credentials running `script.py` share the same team visibility (or **No Team Restrictions**).
+
